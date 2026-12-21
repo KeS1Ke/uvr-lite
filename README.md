@@ -4,7 +4,7 @@
 
 ![version](https://img.shields.io/badge/version-0.1.9-8A2BE2)
 ![python](https://img.shields.io/badge/python-3.10%2B-3776AB)
-![license](https://img.shields.io/badge/license-MIT-green)
+![license](https://img.shields.io/badge/license-MIT--NC-green)
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6)
 ![inference](https://img.shields.io/badge/inference-PyTorch%20CPU%20%2F%20CUDA-orange)
 ![downloads](https://img.shields.io/github/downloads/KeS1Ke/uvr-lite/total)
@@ -251,4 +251,4 @@ Per the MIT license: third-party projects using these models must credit UVR and
 
 ## License
 
-MIT License — see [LICENSE](LICENSE). `msst/` comes from ZFTurbo Music-Source-Separation-Training (MIT). Some files do not keep the upstream copyright header; attribution is in [msst/NOTICE.md](msst/NOTICE.md).
+Original code uses MIT-NC (strict). Commercial use, including internal business use by for-profit organizations, requires prior written permission. See [LICENSE](LICENSE). `msst/` comes from ZFTurbo Music-Source-Separation-Training (MIT). Some files do not keep the upstream copyright header; attribution is in [msst/NOTICE.md](msst/NOTICE.md).

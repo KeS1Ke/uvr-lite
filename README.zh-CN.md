@@ -4,7 +4,7 @@
 
 ![version](https://img.shields.io/badge/version-0.1.9-8A2BE2)
 ![python](https://img.shields.io/badge/python-3.10%2B-3776AB)
-![license](https://img.shields.io/badge/license-MIT-green)
+![license](https://img.shields.io/badge/license-MIT--NC-green)
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6)
 ![inference](https://img.shields.io/badge/inference-PyTorch%20CPU%20%2F%20CUDA-orange)
 ![downloads](https://img.shields.io/github/downloads/KeS1Ke/uvr-lite/total)
@@ -248,4 +248,4 @@ uvr-lite/
 
 ## 许可
 
-MIT License。详见 [LICENSE](LICENSE)。`msst/` 来自 ZFTurbo Music-Source-Separation-Training（MIT），部分文件未保留上游版权头，署名见 [msst/NOTICE.md](msst/NOTICE.md)。
+自研代码采用 MIT-NC 严格版。商用须事先取得书面许可，包括营利性组织的内部业务使用。详见 [LICENSE](LICENSE)。`msst/` 来自 ZFTurbo Music-Source-Separation-Training（MIT），部分文件未保留上游版权头，署名见 [msst/NOTICE.md](msst/NOTICE.md)。

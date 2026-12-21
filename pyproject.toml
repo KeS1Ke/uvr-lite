@@ -8,12 +8,11 @@ version = "0.1.9"
 description = "轻量级人声/伴奏分离与合成工具：BS-RoFormer（模型与 UVR 同源）+ torch 本地推理"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 authors = [{ name = "KeS1Ke" }]
 keywords = ["vocal", "separation", "karaoke", "bs-roformer", "audio"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
     "Topic :: Multimedia :: Sound/Audio :: Analysis",
 ]
 
