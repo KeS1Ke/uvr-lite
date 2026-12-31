@@ -1,13 +1,13 @@
 # uvr-lite
 
-[English](README.md) | **简体中文**
+[英文版](README.md) | **简体中文**
 
-![version](https://img.shields.io/badge/version-0.1.9-8A2BE2)
-![python](https://img.shields.io/badge/python-3.10%2B-3776AB)
-[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red)](LICENSE)
-![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6)
-![inference](https://img.shields.io/badge/inference-PyTorch%20CPU%20%2F%20CUDA-orange)
-![downloads](https://img.shields.io/github/downloads/KeS1Ke/uvr-lite/total)
+![版本](https://img.shields.io/badge/%E7%89%88%E6%9C%AC-0.1.9-8A2BE2)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)
+[![许可协议 MITNC-1.0](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MITNC--1.0-red)](LICENSE)
+![平台](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20Linux%20%7C%20macOS-0078D6)
+![推理引擎](https://img.shields.io/badge/%E6%8E%A8%E7%90%86%E5%BC%95%E6%93%8E-PyTorch%20CPU%20%2F%20CUDA-orange)
+![下载量](https://img.shields.io/github/downloads/KeS1Ke/uvr-lite/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F)
 
 **轻量级人声 / 伴奏分离与合成工具** —— 一个模型文件（约 320 MB），一键安装，输出两个无损音轨，也能把两轨一键合回整曲。同时提供 **中文桌面界面（Windows）** 与 **命令行**。
 
@@ -24,7 +24,7 @@ uvr-lite mix output/歌曲-vocals.flac output/歌曲-instrumental.flac -o mixed
 
 下图为一段 **MiMo TTS 合成人声 + 合成器伴奏** 混合音频的分离效果（对数频谱，冷色低能量 → 暖色高能量）：
 
-![demo](docs/images/demo-spectrograms.png)
+![原始混音、人声与伴奏的频谱对比](docs/images/demo-spectrograms.png)
 
 - **中间（人声轨）**：平滑的谐波横纹随旋律起伏 —— 歌声被完整提取
 - **右侧（伴奏轨）**：低频能量带 + 打击乐瞬态 —— 节奏部分被完整保留
@@ -206,7 +206,7 @@ uvr-lite install-cuda
 
 - **精确求和**：同源分离结果默认精确相加（instrumental = 原混合 − vocals），不归一化即可还原原曲；采样率取两者较高值，单声道自动复制，长度按最长补零/截断
 - **引擎**：`msst/` 为 [ZFTurbo Music-Source-Separation-Training](https://github.com/ZFTurbo/Music-Source-Separation-Training) 的**推理最小子集**（裁剪训练/验证/集成/GUI，仅保留 RoFormer 家族推理路径）
-- **模型**：默认模型托管于本仓库 [GitHub Releases](https://github.com/KeS1Ke/uvr-lite/releases/tag/models)，为 **fp16 瘦身 safetensors** 文件（320 MB；`scripts/strip_model.py` 由原版转换——体积减半、无 pickle 载入面，加载时透明转回 fp32 推理）。SHA256 完整性校验，不入 git；下载器内建多段并发与重试
+- **模型**：默认模型托管于本仓库 [GitHub 发布页](https://github.com/KeS1Ke/uvr-lite/releases/tag/models)，为 **fp16 瘦身 safetensors** 文件（320 MB；`scripts/strip_model.py` 由原版转换——体积减半、无 pickle 载入面，加载时透明转回 fp32 推理）。SHA256 完整性校验，不入 git；下载器内建多段并发与重试
 - **批量处理复用会话**：多文件队列共用一个已加载模型（`Separator` 会话），不再逐文件重载 320MB（fp16 瘦身版）权重
 - **代码结构**
 
@@ -235,9 +235,9 @@ uvr-lite/
 - `scripts/compose.py`：算法作曲引擎（可复现的旋律 + 编曲合成）
 - `scripts/render_spectro.py`：对数频谱图渲染（PNG，本仓库演示图即由此生成）
 
-## 致谢（Reference）
+## 致谢
 
-本项目是独立仓库（非 fork），代码主体为自研 CLI 封装 + ZFTurbo MSST 推理子集，模型与 **Ultimate Vocal Remover** 生态同源。感谢：
+本项目是独立仓库，代码主体为自研 CLI 封装 + ZFTurbo MSST 推理子集，模型与 **Ultimate Vocal Remover** 生态同源。感谢：
 
 - **[Ultimate Vocal Remover GUI](https://github.com/Anjok07/ultimatevocalremovergui)**（Anjok07/aufr33，MIT）—— 人声分离领域标杆项目，本项目的模型生态与设计理念均受其启发
 - **[ZFTurbo / Music-Source-Separation-Training](https://github.com/ZFTurbo/Music-Source-Separation-Training)**（MIT）—— 推理引擎与模型训练框架来源，`msst/` 目录为其裁剪子集
@@ -248,4 +248,4 @@ uvr-lite/
 
 ## 许可
 
-自研代码采用 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE License，除 Anthropic, PBC 外按 MIT 宽松条款授权）。`msst/` 来自 ZFTurbo Music-Source-Separation-Training（MIT），部分文件未保留上游版权头，署名见 [msst/NOTICE.md](msst/NOTICE.md)。
+自研代码采用 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE 许可，除 Anthropic, PBC 外按 MIT 宽松条款授权）。`msst/` 来自 ZFTurbo Music-Source-Separation-Training（MIT），部分文件未保留上游版权头，署名见 [msst/NOTICE.md](msst/NOTICE.md)。

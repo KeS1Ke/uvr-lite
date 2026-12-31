@@ -1,6 +1,6 @@
 # uvr-lite
 
-**English** | [简体中文](README.zh-CN.md)
+**English** | [Simplified Chinese](README.zh-CN.md)
 
 ![version](https://img.shields.io/badge/version-0.1.9-8A2BE2)
 ![python](https://img.shields.io/badge/python-3.10%2B-3776AB)
@@ -46,19 +46,19 @@ Separation of a **MiMo TTS singing voice + synth backing** mixture (log-frequenc
 The base package is **self-contained** — Python, CPU PyTorch and the fp16-slimmed model (320 MB, ~50% smaller than the original 639 MB, a size figure taken from upstream notes and not independently verified here) are all inside; no downloads during installation. The **CUDA engine** (NVIDIA GPU acceleration) is optional and downloaded on demand (semi-online, same approach as UVR official):
 
 1. **Double-click** the installer; pick an install location (default: your user folder) — everything lands in one folder, no scattering
-2. **Optional**: tick "下载 CUDA 推理引擎" (downloads ~3.3 GB, about 4.7 GB on disk) if you have an NVIDIA GPU — fetched during install with a progress page + SHA256 verification; skip it and add it later any time
+2. **Optional**: select the option to download the CUDA inference engine (downloads ~3.3 GB, about 4.7 GB on disk) if you have an NVIDIA GPU — fetched during install with a progress page + SHA256 verification; skip it and add it later any time
 3. **Done** — a ♪ shortcut appears on your **desktop and Start menu**; double-click it to open the GUI
-4. Drag songs in (or pick a folder), choose the model, click **开始分离** (Start Separation) — live progress + ETA; completed files get a ✓, unreadable formats get a ✗ before processing starts
+4. Drag songs in (or pick a folder), choose the model, and start separation — live progress + ETA; completed files get a ✓, unreadable formats get a ✗ before processing starts
 
 Tips:
 
-- **Stem mixing**: the **功能** (mode) dropdown at the bottom switches between **人声/伴奏分离** (separation) and **音轨合成（人声＋伴奏）** (mixing). On the mixing page, drag in vocal/instrumental files (or pick a folder) and they pair automatically; the list shows **✓** paired / **✗** missing counterpart. Adjust vocal/instrumental gain, output format/bit depth and peak normalization, then click **开始合成** (Start Mixing). Mixing loads no model (pure DSP, takes seconds)
-- **Inference engine**: choose **自动 / CPU / CUDA** in the GUI (auto picks the CUDA engine when a GPU is present, CPU otherwise); the switch takes effect after restarting uvr-lite
+- **Stem mixing**: use the mode selector at the bottom to switch between vocal separation and stem mixing. On the mixing page, drag in vocal/instrumental files (or pick a folder) and they pair automatically; the list shows **✓** paired / **✗** missing counterpart. Adjust vocal/instrumental gain, output format/bit depth and peak normalization, then start mixing. Mixing loads no model (pure DSP, takes seconds)
+- **Inference engine**: choose **Auto / CPU / CUDA** in the GUI (auto picks the CUDA engine when a GPU is present, CPU otherwise); the switch takes effect after restarting uvr-lite
 - **Minimize to tray** (optional, off by default): when checked, minimizing hides the window in the notification area instead of the taskbar. Closing the window still exits. The tray menu can show the window again or quit.
-- **No GPU installed yet?** The GUI's **推理引擎** panel has a **下载 CUDA 引擎** button (resumable, multi-mirror fallback) — or run `uvr-lite install-cuda` from the CLI; install it whenever you like, no reinstall needed
+- **Need the CUDA engine?** Download it from the inference engine panel (resumable, multi-mirror fallback) — or run `uvr-lite install-cuda` from the CLI; install it whenever you like, no reinstall needed
 - **Upgrade**: run the installer again — it overwrites in place and keeps your settings
-- **Uninstall**: Control Panel → Programs and Features → uvr-lite, the Start menu item 「卸载 uvr-lite」, or `unins000.exe` in the install folder. Shortcuts, registry settings and the install folder are removed; `logs` in the install folder are kept
-- The GUI is in Chinese by design (target users: family & friends); the CLI below remains for power users
+- **Uninstall**: Control Panel → Programs and Features → uvr-lite, the uvr-lite uninstall shortcut in the Start menu, or `unins000.exe` in the install folder. Shortcuts, registry settings and the install folder are removed; `logs` in the install folder are kept
+- The desktop interface is in Chinese. These instructions describe the controls in English. You can also use the CLI.
 
 ## Quick Start
 
