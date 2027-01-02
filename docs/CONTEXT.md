@@ -2,50 +2,51 @@
 
 轻量级人声/伴奏分离与合成工具：分离把整曲拆成人声/伴奏，合成（mix）再把两者合回整曲。
 
-> 本项目术语表，随实现演进维护。UI 外包装相关术语见 ADR-001。
+> 本项目术语表，随实现演进维护。UI 外包装演进决策见 [ADR-001](adr/ADR-001-ui-wrapper.md)。
 
 ## 核心术语
 
 | 术语 | 定义 |
 |---|---|
 | **分离（separate）** | 将一段混合音频拆成两条音轨：人声（vocals）与伴奏（instrumental）。伴奏 = 原曲 − 人声（数学无损）。重复分离整对共用编号，如 `song-2-vocals` / `song-2-instrumental`；任一侧已有文件时该编号不再复用。 |
-| **合成（mix）** | 分离的逆运算：把分离出的人声与伴奏重新合成为整曲。默认精确求和（同源产物可近似无损还原），可选按轨增益与峰值归一化（-1 dBFS）；纯 DSP，不加载模型、不 import torch。进度 phase 为 `decode` / `mix` / `write`，取消抛 `CancelledError` 并清理半成品。 |
+| **合成（mix）** | 分离的逆运算：把分离出的人声与伴奏重新合成为整曲。默认精确求和（同源产物可近似无损还原），可选按轨增益与峰值归一化（-1 dBFS）；纯 Rust/DSP 流式分块，不加载模型、不 import torch。进度 phase 为 `decode` / `mix` / `write`，取消抛 `CancelledError` 并清理半成品。 |
 | **配对（stem pairing）** | 按文件名自动识别人声/伴奏并成对：`-vocals` / `_vocals` 对应人声，`-instrumental` / `_instrumental` / `-inst` / `_inst` 对应伴奏（大小写不敏感、扩展名可不同，另兼容空格分隔）。`pair_stems()` 结果分**已配对 / 未配对 / 忽略**三类；同基名多候选只配最早的一对，其余进未配对，不静默挑文件。 |
-| **模型（model）** | 训练好的分离网络权重，当前分发 fp16 safetensors（`*.lite.safetensors`；历史 `.ckpt` 格式仍可加载，engine 按扩展名分流）。`bs_roformer_ep317` 为主力，`mel_band_karaoke` 备选。SHA256 校验，不入 git。 |
-| **引擎（engine）** | `uvr_lite/engine.py` 的分离执行层，提供 `separate_file()` 纯函数接口（输入/输出/参数）。 |
-| **audio_io** | `uvr_lite/audio_io.py`：解码 / 重采样 / 文件扫描的共享层（soundfile + soxr，audioread 兜底 m4a），engine 与 mix 共用且不 import torch；`engine._load_audio` 保留为薄封装兼容旧调用点。 |
+| **5 档梯度模型（models）** | 按硬件门槛与质量由低到高排列的五套预设（见 [uvr_lite/models.py](../uvr_lite/models.py)）：① `scnet_cpu`（SCNet Base，42 MB，CPU 友好，随包内置）→ ② `mel_kim`（913 MB，4 GB+ VRAM）→ ③ `bs_revive2`（639 MB，6 GB+ VRAM，随包内置）→ ④ `bs_resurrection`（205 MB，8 GB+ VRAM）→ ⑤ `mel_becruily_deux`（435 MB，8 GB+ VRAM）。支持逐个按需安装与卸载，逐文件校验 SHA-256。 |
+| **自定义模型（custom_models）** | 用户在设置页导入本地权重（`.ckpt`/`.safetensors`/`.pth`/`.pt`）与配置（`.yaml`/`.yml`），支持 `bs_roformer` / `mel_band_roformer` / `bs_conformer` / `mel_band_conformer` / `scnet`。导入前通过安全 YAML 加载与模型实例化校验，复制到 `models/custom/<slug>/` 并记录到 `models/custom_models.json`（覆盖更新保留，卸载只删副本不碰原文件）。 |
+| **引擎（engine）** | `uvr_lite/engine.py` 的分离执行层，提供 `Separator` 会话复用类与 `separate_file()` 薄封装。 |
+| **audio_io / output_policy** | `uvr_lite/audio_io.py`：支持 18 种音频格式的解码 / 重采样 / 顶层扫描共享层（`libsndfile` 10 种 + `audioread` 8 种，不 import torch）；`uvr_lite/output_policy.py`：统一管理 7 种输出格式（`auto`/`flac`/`wav`/`mp3`/`ogg`/`opus`/`aiff`）、采样率约束与超峰浮点切换。 |
 | **进度回调（progress_callback）** | 分离 / 合成向调用方上报进度的钩子：`callback(phase, done, total) -> bool`。返回 `False` 表示请求取消。普通推理子块为 `chunk`，TTA 增强子块为 `tta_chunk`，分别映射进度区间。 |
-| **取消（cancel）** | 用户中止当前任务。分离 / 合成收到回调返回 `False` 后抛 `CancelledError`（`uvr_lite/errors.py` 共享，engine 继续 re-export 兼容旧调用）；UI 清理半成品输出。 |
-| **半成品清理** | 取消后删除未写完的输出文件（`*-vocals.*` / `*-instrumental.*`，合成 `*-mix.*`），不留残缺文件。 |
-| **任务队列（queue）** | UI 中待处理音频的列表。**两种添加方式**：选择文件（多选/拖拽）或选择输入文件夹（扫描其中常见音频格式 mp3/flac/wav/ogg/m4a，默认不递归、去重追加）。拖放与「选择文件夹」共用同一条扫描路径：拖入的每一项按「目录 → 扫顶层音频 / 文件 → 后缀过滤」分流，跨文件夹去重后追加。按添加顺序逐个处理；单文件失败跳过继续，结束汇总"成功 N / 失败 M"。处理开始前先做一次格式预检：无法识别为音频的列表项标 ✗「（格式不支持）」，留在列表中但不进入本次队列；全部都无法识别时不启动任务。 |
-| **ETA** | 预计剩余时间，按已完成文件的平均速度线性估算。 |
-| **UI 外包装** | 面向非专业用户的 PySide6 桌面界面，进程内调用引擎，不改变 CLI 行为。 |
-| **全量安装包** | Inno Setup 7 制作的标准安装程序（`installer/install.iss`）：代码快照 + 内置绿色 Python（含全部依赖）+ CPU torch + fp16 模型权重内置，安装即用。**2026-09 修订（半在线）**：CUDA torch **不在包内**，由默认不勾选的附加任务「下载 CUDA 推理引擎（约 3.3 GB，需联网）」在安装过程中联网拉取（ExternalSize 3.27GB，带 SHA256 校验与进度页），也可事后在应用内或 CLI `uvr-lite install-cuda` 补装。 |
-| **推理引擎切换** | `torch_cpu/` 与（按需安装后才存在的）`torch_cuda/` 两套独立 torch，应用内选择（自动/CPU/CUDA）写 `torch.ini`，启动时 `uvr_lite/__init__.py` 把对应目录插入 sys.path（重启生效）。**2026-09 修订**：随包内置的只有 CPU torch，`torch_cuda/` 需上述下载后才存在。 |
-| **CUDA 引擎环境门槛** | CUDA wheel 只有一个实测版本（`torch-2.7.1+cu128-cp312-cp312-win_amd64.whl`，cp312/win_amd64），而包声明 `requires-python >= 3.10`。故 `download.cuda_engine_requirements()` 在**下载前**校验：仅 **64 位 x64 Windows + Python 3.12** 放行（`sys.platform=="win32"`、`platform.machine()` 为 x64、指针 8 字节、ABI 标签匹配），32 位解释器 / ARM64 Windows / 非 Windows 均拒绝；不匹配抛 `CudaEngineUnsupportedError`（完整文案含「装官方安装包」或「用 PyPI 装 cu128 torch」两条出路），UI 侧 `cuda_engine_supported()`/`cuda_engine_block_reason()` 据此禁用下载按钮（label 首句、tooltip 完整文案）。**已安装（`torch_cuda/` 就绪）优先直接返回，不再做环境门槛**；标签从 wheel 文件名解析（单一来源）。不按 ABI 动态换 wheel——每个 ABI 都需要一份实测 SHA256 与字节数。 |
-| **绿色 Python** | python-build-standalone 发行版，打包机下载后与依赖一起打进安装包；运行时直接使用（无 venv）。 |
-| **单安装目录** | 全部组件（代码 + Python + torch_cpu（勾选后追加 torch_cuda）+ 模型 + logs）位于用户选择的一个目录内；卸载 = 控制面板卸载（删目录 + 快捷方式 + 注册表）。 |
-| **快捷方式** | 安装后生成桌面 + 开始菜单两处入口（♪ 图标），指向 `python\pythonw.exe -m uvr_lite.ui`（WorkingDir=app）。 |
-| **参数记忆** | QSettings 记住上次的模型/参数/输出目录，下次启动直接可用。 |
-| **运行日志** | 本地文件日志：写 `安装目录/logs/uvr-lite.log`（RotatingFileHandler，单文件 2 MB、保留 3 个回滚，UTF-8，只记录 WARNING 及以上）；UI/CLI 错误弹窗附日志路径；安装器创建空的 logs 目录，卸载不影响。仅用于本地排错，非遥测/非结构化日志方案（2026-09 补）。 |
+| **取消与半成品清理** | 回调返回 `False` 后抛 `CancelledError`（`uvr_lite/errors.py`）；写入阶段始终先落 `*.part` 再原子替换，取消后删除本次已写出的半成品，不留残缺文件。 |
+| **任务队列（queue）** | UI 中待处理音频的列表，支持多选、拖拽或选择文件夹（非递归扫描 18 种音频格式，去重追加）。按添加顺序经 Rust `run_batch` 串行处理；开始前先做格式预检（不可解码项标 ✗ 跳过）；单文件失败跳过继续，结束汇总"成功 N / 失败 M"。 |
+| **UI 外包装** | 面向非专业用户的中/英双语 PySide6 桌面界面，仅提供桌面入口（无 CLI）。顶部「人声分离 / 音轨合成 / 设置」三页，分离页与设置页均提供硬件性能推荐，切换页面保留任务队列，启动时恢复上次任务页。 |
+| **全量离线安装包** | Inno Setup 7 制作的单包标准安装程序（`installer/install.iss`）：内置代码快照 + 绿色 Python 3.12 + CPU torch + 默认随包模型（`scnet_cpu` + `bs_revive2`），纯离线安装即用。CUDA 引擎不在安装向导中提供，可在应用内「设置 → 推理引擎」随时按需安装或卸载。默认安装位置 `{userpf}\uvr-lite`（`%LOCALAPPDATA%\Programs\uvr-lite`）。 |
+| **GitHub 覆盖更新（updater）** | `uvr_lite/updater.py`：检测 GitHub Releases 新版本（策略：`notify` 启动提醒 / `auto` 自动下载 / `off` 手动检查），校验 SHA-256 后以 `/SP- /SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /RESTART /DIR=...` 启动安装器。`install.iss` 的 `[InstallDelete]` 只刷新 `app/`、`python/`、`torch_cpu/`，保留 `torch_cuda/`、`models/`（含自定义模型）、`logs/` 与 `torch.ini`。 |
+| **推理引擎切换与卸载** | `torch_cpu/` 与（按需安装的）`torch_cuda/` 独立存放；应用内切换写 `torch.ini`。若当前进程尚未 `import torch`，`refresh_torch_paths()` 即时热生效，否则提示重启生效。应用内卸载 `torch_cuda/` 时若当前未加载 CUDA 立即删除，否则写 `.pending_uninstall` 在下次启动时自动清理。 |
+| **CUDA 引擎环境门槛** | 内置 CUDA wheel 仅提供 `cp312 / win_amd64`（`torch-2.7.1+cu128`），下载前由 `download.cuda_engine_requirements()` 校验（64 位 x64 Windows + Python 3.12 放行）；不匹配时禁用下载并给出完整说明与 PyPI 替代命令。 |
+| **快捷方式与启动器** | 安装版生成桌面与开始菜单快捷方式（♪ 图标），指向 `{app}\python\pythonw.exe -m uvr_lite.ui --model-dir "{app}\models"`；源码版提供 `.venv/Scripts/uvr-lite.exe`（`.venv/bin/uvr-lite`）与自动切入 `.venv` 的 `uvr-lite.pyw`。 |
+| **界面语言与参数记忆** | 轻量词典 `uvr_lite/ui/i18n.py` 驱动中/英实时热切换（无 Qt `.qm`）；`QSettings("uvr-lite", "uvr-lite")` 记住模型、参数、输出目录、更新策略与语言；首次安装由 Inno Setup 写入 `HKCU\Software\uvr-lite\uvr-lite\language` 联动初始化。 |
+| **运行日志与卸载** | 单一共享 `RotatingFileHandler` 写 `{安装目录}/logs/uvr-lite.log`（2 MB × 3，UTF-8，仅 WARNING 及以上，带线程锁防 Windows 回滚锁冲突）。卸载清理快捷方式、注册表（`HKCU\Software\uvr-lite`）、`app/`、`python/`、`torch_cpu/`、`torch_cuda/`、`torch.ini` 与 `models/`，有意保留 `logs/` 供报障排错。 |
 
 ## 文件角色
 
 | 路径 | 角色 |
 |---|---|
-| `uvr_lite/engine.py` | 分离引擎（进度回调 + 取消） |
-| `uvr_lite/mix.py` | 合成引擎 `combine()`：人声＋伴奏回混，纯 DSP（不加载模型、不 import torch） |
-| `uvr_lite/stems.py` | 音轨配对（`pair_stems` / `find_stem_pairs` / `split_stem`），CLI 批量与 UI 合成页共用 |
-| `uvr_lite/audio_io.py` | 解码/重采样/扫描共享层（engine 与 mix 共用，不 import torch） |
-| `uvr_lite/errors.py` | 共享 `CancelledError`（engine 与 mix 共用，engine re-export 兼容旧调用） |
-| `uvr_lite/__init__.py` | 版本 + torch 二进制切换（torch.ini / UVR_TORCH） |
-| `uvr_lite/ui/` | UI 包（主窗口、分离/合成 Worker、设备切换、功能页切换） |
-| `installer/install.iss` | Inno Setup 安装脚本（base 文件复制 + 可选 CUDA 引擎联网下载 + 快捷方式 + 卸载清理） |
-| `installer/copy_app.py` | 打包用代码快照复制（排除规则） |
-| `scripts/build_installer.py` | 打包脚本：组装 bundle（Python+依赖+CPU torch+模型）→ ISCC 编译出单个 `uvr-lite-setup_v{version}.exe`（2026-09 修订：不再有 cpu/full 双变体） |
+| [native/lib.rs](../native/lib.rs) / [native/files.rs](../native/files.rs) | Rust 核心：分块、反射填充、时移与 TTA、滚动重叠相加、伴奏相减、流式混合与归一化、目录扫描、配对、命名及批处理循环 |
+| [uvr_lite/native.py](../uvr_lite/native.py) | Rust `uvr_dsp` ctypes 同步绑定；构建用 `python scripts/build_native.py`，离线回归用 `python scripts/verify_native.py` |
+| [uvr_lite/models.py](../uvr_lite/models.py) | 5 档内置模型注册表（URL / SHA-256 / 体积 / 硬件推荐 / 退役清单）与旧键兼容解析 |
+| [uvr_lite/custom_models.py](../uvr_lite/custom_models.py) | 自定义模型校验、架构推断、安全 YAML 加载与 `models/custom/` 增删查 |
+| [uvr_lite/download.py](../uvr_lite/download.py) | 模型与 CUDA 引擎多段断点续传下载、SHA-256 校验与按需卸载 |
+| [uvr_lite/updater.py](../uvr_lite/updater.py) | GitHub Releases 更新检查、SHA-256 校验下载与静默覆盖更新启动 |
+| [uvr_lite/engine.py](../uvr_lite/engine.py) | 分离引擎（`Separator` 会话复用 + `separate_file` 薄封装） |
+| [uvr_lite/mix.py](../uvr_lite/mix.py) | 合成引擎 `combine()`：流式分块人声＋伴奏回混，纯 DSP（不 import torch） |
+| [uvr_lite/stems.py](../uvr_lite/stems.py) | 音轨配对与共享输出命名（`pair_stems` / `find_stem_pairs` / `split_stem`） |
+| [uvr_lite/audio_io.py](../uvr_lite/audio_io.py) / [uvr_lite/output_policy.py](../uvr_lite/output_policy.py) | 18 格式解码重采样扫描共享层 & 7 格式写出策略 |
+| [uvr_lite/errors.py](../uvr_lite/errors.py) / [uvr_lite/log.py](../uvr_lite/log.py) | 共享 `CancelledError` & 线程安全本地文件日志 |
+| [uvr_lite/__init__.py](../uvr_lite/__init__.py) | 版本号、torch_cpu/torch_cuda 路径热切换与启动期延迟卸载清理 |
+| [uvr_lite/ui/](../uvr_lite/ui/) | PySide6 双语桌面 UI（分离 / 合成 / 设置三页、硬件推荐矩阵、自定义模型导入、更新横幅、后台 Worker） |
+| [installer/install.iss](../installer/install.iss) / [installer/copy_app.py](../installer/copy_app.py) | Inno Setup 7 安装/覆盖更新/卸载脚本与代码快照复制器 |
+| [scripts/build_installer.py](../scripts/build_installer.py) | 一键打包脚本（从 `pyproject.toml` 派生依赖 → 编译原生库 → 组装 bundle → 一致性校验 → ISCC 编译） |
 
-## 决策索引
+## 历史决策索引
 
-- ADR-001：UI 外包装（UI/引擎接口/分发全套决策，24 条 + 5 项默认）；2026-08-03 更新：分发改为 **Inno Setup 全量安装包**（内置绿色 Python 3.12 + CPU/CUDA 双 torch + fp16 模型，用户免联网下载；此前 PyInstaller 向导因收集 bug 弃用、NSIS 因 ~2GB 上限弃用）。**该「双 torch 内置」形态已于 2026-09 废止（CUDA torch 降为可勾选联网下载），见下一条**
-- 2026-09 修订（同一条目的演变）：改为 **单包半在线**——只出单个 `uvr-lite-setup_v{version}.exe`，base 内置 CPU torch + fp16 模型离线可用，CUDA 引擎降为安装时可勾选的联网下载任务（或事后 `uvr-lite install-cuda` 补装），故不再有 cpu/full 两个安装包变体；同步补记「运行日志」条目
-- 2026-10（0.1.7）：新增**音轨合成**（分离的逆运算）。CLI `uvr-lite mix`：单对 `mix VOCALS INSTRUMENTAL -o DIR`，或 `mix --batch DIR` 自动配对批量；参数 `--format/--pcm/--vocal-gain/--inst-gain/--normalize`。UI 底部「功能」下拉在「人声/伴奏分离」与「音轨合成（人声＋伴奏）」两页（QStackedWidget，不增加窗口最小高度）间切换，合成页拖入文件/文件夹自动配对并以 ✓/✗ 标注。合成复用分离的进度/取消契约（phase decode/mix/write，`CancelledError` 由 `errors.py` 共享），解码/重采样/扫描抽到 `audio_io` 共享层，不新增依赖
+- **ADR-001**（2026-08 → 2026-12）：桌面 UI 外包装与分发演进——从最初 PyInstaller/NSIS 探索转为 **Inno Setup 7 单包半在线**（CPU torch 离线内置，CUDA 按需下载/卸载），v0.2.0 移除旧版 CLI（`cli.py`）与质量档（`quality.py`），引入 Rust DSP 核心、5 档梯度模型（SCNet → Becruily Deux）、自定义模型导入与 GitHub 覆盖更新。
