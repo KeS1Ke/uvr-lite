@@ -1,27 +1,33 @@
-# uvr-lite
+<h1 align="center">uvr-lite</h1>
 
-**English** | [简体中文](README.zh-CN.md)
+<p align="center">
+  <strong>Bilingual desktop app for batch vocal separation and stem mixing.</strong>
+</p>
 
-![version](https://img.shields.io/badge/version-0.3.0-8A2BE2)
-![python](https://img.shields.io/badge/python-3.10%2B-3776AB)
-[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red)](LICENSE)
-![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6)
-![inference](https://img.shields.io/badge/inference-PyTorch%20CPU%20%2F%20CUDA-orange)
-![downloads](https://img.shields.io/github/downloads/KeS1Ke/uvr-lite/total)
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.3.0-8A2BE2" alt="version 0.3.0" />
+  <img src="https://img.shields.io/badge/python-3.10%2B-3776AB" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6" alt="Windows, Linux, macOS" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-red" alt="MITNC-1.0" /></a>
+</p>
 
-Bilingual desktop app for batch vocal separation and stem mixing, with a 5-tier model ladder (from CPU-viable fast separation to flagship RoFormer vocal models), optional install/uninstall for both models and the CUDA engine, custom model import, and built-in GitHub overlay updates. The current source provides a GUI only.
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
+  <a href="#separate">Separate</a> · <a href="#models">Models</a> · <a href="#mix">Mix</a> · <a href="#run-from-source">Run from source</a> · <a href="#demo">Demo</a> · <a href="GUIDE.md">Full guide</a>
+</p>
+
+<p align="center"><a href="https://github.com/KeS1Ke/uvr-lite/releases/latest"><strong>Download for Windows</strong></a> · <a href="GUIDE.md">Read the full guide</a></p>
 
 ![Separate](docs/images/desktop-separate.png)
 
 [Mix view](docs/images/desktop-mix.png) · [Settings view](docs/images/desktop-settings.png)
 
-The Settings tab groups language, tray behavior, logs, GitHub overlay update policy (`notify` / `auto` / `off`), device selection, CUDA engine install/uninstall, hardware performance guide, built-in & custom model management, time shifts, batch size, and TTA. Switching tabs preserves both queues.
+Bilingual desktop app for batch vocal separation and stem mixing, with a 5-tier model ladder (from CPU-viable fast separation to flagship RoFormer vocal models), optional install/uninstall for both models and the CUDA engine, custom model import, and built-in GitHub overlay updates. The current source provides a GUI only.
 
-## Run from source
-
-Install Python 3.10+, Rust 1.73+, and a compatible linker. Run `install.bat` on Windows or `bash install.sh` on Linux/macOS. The installer checks Python and Rust upfront, creates `.venv`, compiles the Rust DSP library (`uvr_dsp`), installs desktop dependencies, and fetches the default CPU-ready model. Launch `.venv/Scripts/uvr-lite.exe` or `.venv/bin/uvr-lite`.
-
-On Windows with `.venv` (or global dependencies) and `uvr_dsp.dll` built, you can also double-click `uvr-lite.pyw`. When dependencies are already installed, run `python scripts/build_native.py` and then `python -m uvr_lite.ui`. Rebuild after changing Rust. Run offline regression checks with `python scripts/verify_native.py`.
+The Settings tab groups language, tray behavior, logs, GitHub overlay update policy (`notify` / `auto` / `off`), device selection, CUDA engine install/uninstall, hardware performance guide, built-in & custom model management, time shifts, batch size, and TTA. Switching tabs preserves both queues. For step-by-step instructions see the [full guide](GUIDE.md).
 
 ## Separate
 
@@ -30,6 +36,8 @@ Drop audio files or folders onto the Separate page, pick a model tier, and selec
 - **Input formats (18)**: WAV, FLAC, MP3, OGG, OPUS, AIFF, AIF, CAF, W64, RF64 via `libsndfile`; M4A, AAC, WMA, ALAC, APE, WV, WEBM, MP4 via `audioread` (requires a system decoder such as FFmpeg).
 - **Output formats (7)**: `auto` (FLAC, or 32-bit float WAV on peaks > 0 dBFS), `flac`, `wav`, `mp3`, `ogg`, `opus`, and `aiff` (32-bit float AIFF on peaks > 0 dBFS).
 - Set batch size to `1` for limited VRAM. Extra time shifts and TTA increase inference time.
+
+## Models
 
 | Tier | Model | Arch | Size | Vocal SDR | Recommended Hardware | Bundled (Win) |
 |---|---|---|---|---|---|---|
@@ -51,6 +59,12 @@ Windows installers bundle Tier 1 (`scnet_cpu`) and Tier 3 (`bs_revive2`) with CP
 Drop matching `song-vocals` and `song-instrumental` (or `song-inst`) files from the same folder onto the Mix page. Extensions may differ. Unity gain with normalization disabled sums the stems directly. Subtracting vocals from the input gives the backing track; integer encoding adds quantization error. Normalization targets approximately −1 dBFS; lossless peaks over 0 dBFS automatically switch to 32-bit float WAV (or float AIFF for `aiff`).
 
 Rust (`native/lib.rs`, `native/files.rs`) handles windowing, overlap-add, shifts, TTA, streaming stem mixing, scanning, pairing, and batch execution. PyTorch runs model inference and PySide6 drives the desktop interface. Mixing streams common formats without importing PyTorch.
+
+## Run from source
+
+Install Python 3.10+, Rust 1.73+, and a compatible linker. Run `install.bat` on Windows or `bash install.sh` on Linux/macOS. The installer checks Python and Rust upfront, creates `.venv`, compiles the Rust DSP library (`uvr_dsp`), installs desktop dependencies, and fetches the default CPU-ready model. Launch `.venv/Scripts/uvr-lite.exe` or `.venv/bin/uvr-lite`.
+
+On Windows with `.venv` (or global dependencies) and `uvr_dsp.dll` built, you can also double-click `uvr-lite.pyw`. When dependencies are already installed, run `python scripts/build_native.py` and then `python -m uvr_lite.ui`. Rebuild after changing Rust. Run offline regression checks with `python scripts/verify_native.py`. Detailed steps and troubleshooting are in the [full guide](GUIDE.md#run-from-source).
 
 ## Demo
 
