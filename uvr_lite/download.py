@@ -2,8 +2,7 @@
 
 - 断点续传：`.part`（多分段时 `.part.s0..sN`）已存在时用 HTTP Range 头续传，
   避免中断后全量重下；取消与全部源失败都保留已下载分片
-- 多源回退：按 ckpt_url → mirror_urls 顺序尝试，逐个失败才报错；注册表当前
-  mirror_urls 为空（未发布同内容镜像，原因见 models.py），实际只有主源
+- 模型使用 GitHub Releases / HuggingFace，CUDA 仅使用 PyTorch 官方源。
 
 权重为数百 MB 量级，不入 git；安装脚本与首次分离前自动调用本模块。
 """
@@ -15,7 +14,6 @@ import os
 import platform
 import re
 import shutil
-import socket
 import struct
 import sys
 import tempfile
@@ -25,20 +23,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from . import _base_dir
-from .models import MODEL_REGISTRY, get_model_info
+from . import _base_dir, loaded_torch_is_cpu_only, refresh_torch_paths
+from .custom_models import delete_custom_model, is_custom_model
+from .models import MODELS, get_model_info
 
-# 浏览器 UA：阿里云 pytorch-wheels 等镜像对非浏览器 UA 返回 403（曾实测），
-# GitHub/镜像站对默认 UA 也可能限速。
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
-
-# tqdm 仅用于终端进度条装饰；安装链环境（绿色 Python）可能没有它，
-# 下载逻辑本身走 progress_callback，无 tqdm 时静默降级。
-try:
-    from tqdm.auto import tqdm
-except ImportError:
-    tqdm = None
 
 
 def repo_root() -> Path:
@@ -71,19 +61,23 @@ def models_dir() -> Path:
 
 
 def config_path(name: str) -> Path:
-    """模型配置 yaml（随包分发，位于 uvr_lite/configs/）"""
+    """模型配置 yaml（内置模型位于 uvr_lite/configs/，自定义模型取其注册路径）。"""
     info = get_model_info(name)
+    if "config_path" in info:
+        return Path(info["config_path"])
     return Path(__file__).resolve().parent / "configs" / info["config"]
 
 
 def model_file(name: str) -> Path:
-    """本地权重路径，以注册表 filename 为准（safetensors 或 .ckpt）。
+    """本地权重路径，以注册表 checkpoint（或自定义 weight_path）为准。
 
-    注册表的 filename 是本地文件名的唯一权威来源；调用方不得自行拼接
-    `{name}.ckpt`，否则已存在的 safetensors 权重会被判成未下载而重复下载。
+    注册表的 checkpoint 是本地文件名的唯一权威来源；调用方不得自行拼接
+    `{name}.ckpt`，否则已存在的权重会被判成未下载而重复下载。
     """
     info = get_model_info(name)
-    return models_dir() / info.get("filename", f"{name}.ckpt")
+    if is_custom_model(name):
+        return Path(info["weight_path"])
+    return models_dir() / info["checkpoint"]
 
 
 def sha256_of(path: Path) -> str:
@@ -95,13 +89,66 @@ def sha256_of(path: Path) -> str:
 
 
 def retired_model_files(name: str) -> list[Path]:
-    """退役（旧分发物）权重的本地路径，由注册表 retired_filenames 决定。
+    """退役（旧分发物）权重的本地路径，由注册表 retired 决定。
 
-    与 model_file 同一权威来源（filename/retired_filenames 都在注册表里）；
-    只给出路径，不判断存在性、不碰文件。CLI 的 models 列表可据此提示可回收项。
+    与 model_file 同一权威来源（checkpoint/retired 都在注册表里）；
+    只给出路径，不判断存在性、不碰文件。
     """
+    if is_custom_model(name):
+        return []
     info = get_model_info(name)
-    return [models_dir() / fn for fn in info.get("retired_filenames", [])]
+    return [models_dir() / fn for fn in info.get("retired", ())]
+
+
+def model_status(name: str) -> tuple[bool, int, bool]:
+    """查询模型本地状态：返回 (installed, disk_bytes, has_partial)。"""
+    if is_custom_model(name):
+        info = get_model_info(name)
+        return bool(info["installed"]), int(info["size_bytes"]), False
+    ckpt = model_file(name)
+    installed = ckpt.is_file()
+    part = ckpt.with_suffix(ckpt.suffix + ".part")
+    seg_parts = list(ckpt.parent.glob(part.name + ".s*"))
+    has_partial = part.is_file() or bool(seg_parts)
+    disk_bytes = 0
+    for path in (ckpt, _verified_marker(ckpt), part, *seg_parts):
+        try:
+            if path.is_file():
+                disk_bytes += path.stat().st_size
+        except OSError:
+            pass
+    return installed, disk_bytes, has_partial
+
+
+def uninstall_model(name: str) -> int:
+    """卸载指定模型的权重、校验标记、断点分片及退役遗留文件；返回释放字节数。"""
+    if is_custom_model(name):
+        return delete_custom_model(name)
+    ckpt = model_file(name)
+    targets: list[Path] = []
+    for base_file in (ckpt, *retired_model_files(name)):
+        part = base_file.with_suffix(base_file.suffix + ".part")
+        targets.extend((
+            base_file,
+            _verified_marker(base_file),
+            part,
+            *base_file.parent.glob(part.name + ".s*"),
+        ))
+    freed = 0
+    seen: set[Path] = set()
+    for path in targets:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            if not path.exists():
+                continue
+            size = path.stat().st_size
+            path.unlink()
+            freed += size
+        except OSError as e:
+            _log().warning("模型文件清理失败: %s: %s", path, e)
+    return freed
 
 
 # ---------- 校验缓存 ----------
@@ -142,11 +189,7 @@ def _download_single(url: str, tmp: Path,
 
     progress_callback(done_bytes, total_bytes) -> bool：返回 False 视为用户
     取消，抛 InterruptedError（保留 .part 供下次续传）。
-
-    设置 socket 默认超时：服务器断流后 TCP 半开连接时，
-    read 不会永远阻塞（否则安装器会无限卡死）。
     """
-    socket.setdefaulttimeout(60)
     existing = tmp.stat().st_size if tmp.exists() else 0
     headers = {"User-Agent": UA}
     if existing:
@@ -154,7 +197,7 @@ def _download_single(url: str, tmp: Path,
 
     req = urllib.request.Request(url, headers=headers)
     try:
-        resp = urllib.request.urlopen(req)
+        resp = urllib.request.urlopen(req, timeout=60)
     except urllib.error.HTTPError as e:
         if e.code == 416 and existing:
             match = re.fullmatch(r"bytes \*/(\d+)", e.headers.get("Content-Range", ""))
@@ -162,7 +205,8 @@ def _download_single(url: str, tmp: Path,
             if match is not None and existing == int(match.group(1)):
                 return  # 仅当本地长度等于服务端总长时认为下载已完成
             tmp.unlink()  # 旧的超长或无法确认的断点不能作为完整下载
-            return _download_single(url, tmp, progress_callback)
+            _download_single(url, tmp, progress_callback)
+            return
         e.close()
         raise
 
@@ -190,18 +234,10 @@ def _download_single(url: str, tmp: Path,
         total = remaining
 
     mode = "ab" if resume else "wb"
-    # 进度起点：续传从 existing 起；服务器忽略 Range 重下时文件被截断，从 0 起
-    start = existing if resume else 0
-    bar = None
-    if tqdm is not None:
-        bar = tqdm(initial=start, total=total, unit="B", unit_scale=True,
-                   desc=f"下载 {tmp.name[:-5]}", miniters=1)
     try:
         with open(tmp, mode) as f:
             while chunk := resp.read(1 << 20):
                 f.write(chunk)
-                if bar is not None:
-                    bar.update(len(chunk))
                 # f.tell() 即已落盘字节（续传含 existing），不存在双计
                 if progress_callback is not None and not progress_callback(f.tell(), total):
                     raise InterruptedError("下载已取消")
@@ -209,8 +245,6 @@ def _download_single(url: str, tmp: Path,
                 raise EOFError(f"单连接下载长度不匹配，预期 {total} 字节，实际 {f.tell()}")
     finally:
         resp.close()
-        if bar is not None:
-            bar.close()
 
 
 PARALLEL_SEGMENTS = 8        # 分段下载并发连接数
@@ -236,9 +270,8 @@ def _probe_range(url: str) -> tuple:
     用 Range: bytes=0-0 请求——支持 Range 的服务器返回 206 + Content-Range
     （可拿到总大小）；忽略 Range 的服务器返回 200 全量（立即关闭连接）。
     """
-    socket.setdefaulttimeout(30)
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Range": "bytes=0-0"})
-    resp = urllib.request.urlopen(req)
+    resp = urllib.request.urlopen(req, timeout=30)
     try:
         if resp.status == 206:
             cr = _content_range(resp.headers.get("Content-Range", ""))
@@ -262,7 +295,6 @@ def _download_segment(url: str, part: Path, start: int, end: int,
     cancel_check() 返回 True 时抛 InterruptedError（段文件保留）；
     on_chunk(n) 每写入 n 字节调用一次（进度增量上报）。
     """
-    socket.setdefaulttimeout(60)
     segment_size = end - start + 1
     if part.exists() and part.stat().st_size > segment_size:
         part.unlink()  # 旧下载器可能把忽略 Range 的整文件保存成分段
@@ -274,7 +306,9 @@ def _download_segment(url: str, part: Path, start: int, end: int,
             return
         headers = {"User-Agent": UA, "Range": f"bytes={start + done}-{end}"}
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as resp:
+            with urllib.request.urlopen(
+                urllib.request.Request(url, headers=headers), timeout=60
+            ) as resp:
                 cr = _content_range(resp.headers.get("Content-Range", ""))
                 if (resp.status != 206 or cr is None or cr[:2] != (start + done, end)
                         or (expected_total is not None and cr[2] != expected_total)):
@@ -456,6 +490,11 @@ def ensure_model(name: str, force: bool = False,
     退役权重（retired_filenames，见 models.py）；未就绪时不动任何文件。
     """
     info = get_model_info(name)
+    if is_custom_model(name):
+        ckpt = Path(info["weight_path"])
+        if not ckpt.is_file():
+            raise FileNotFoundError(f"自定义模型权重文件不存在: {ckpt}")
+        return ckpt
     ckpt = model_file(name)
     expected_sha = info["sha256"]
 
@@ -474,7 +513,7 @@ def ensure_model(name: str, force: bool = False,
         ckpt.unlink()
 
     print(f"下载模型 {name}（{info['description']}）")
-    urls = [info["ckpt_url"], *info.get("mirror_urls", [])]
+    urls = [info["url"]]
     _download(urls, ckpt, progress_callback)
     actual = sha256_of(ckpt)
     if actual != expected_sha:
@@ -484,7 +523,7 @@ def ensure_model(name: str, force: bool = False,
         _log().error("下载后 SHA256 校验失败: %s 期望 %s，实际 %s", ckpt, expected_sha, actual)
         raise RuntimeError(
             f"SHA256 校验失败: 期望 {expected_sha}，实际 {actual}。"
-            f"下载源可能已变更，请检查 {info['ckpt_url']}"
+            f"下载源可能已变更，请检查 {info['url']}"
         )
     _mark_verified(ckpt, expected_sha)
     print(f"完成: {ckpt}（{ckpt.stat().st_size / 1e6:.0f} MB）")
@@ -493,20 +532,14 @@ def ensure_model(name: str, force: bool = False,
 
 
 def download_all() -> None:
-    for name in MODEL_REGISTRY:
+    for name in MODELS:
         ensure_model(name)
 
 
 # ---------- CUDA 推理引擎（torch 二进制）下载 ----------
-# 单包安装只含 CPU torch；CUDA 引擎由用户应用内/CLI 额外下载（半在线模式，
+# 单包安装只含 CPU torch；CUDA 引擎由用户应用内 额外下载（半在线模式，
 # 与 UVR 官方同策略）。wheel 自包含全部 CUDA 运行库（torch/lib 内 16 个
 # cudnn/cublas/cufft DLL，无独立 nvidia-* 包，解压即用）。
-# 镜像按实测速度排序（2026-09-29 复测：3.27GB wheel，8 并发聚合 / 单连接）：
-#   官方 4.4 / 2.19MB/s > SJTU 2.0 / 2.02MB/s > 阿里云 0.17 / 0.02MB/s。
-# 2026-08-04 旧基线为 SJTU 15-17 > 官方 13-14 > 阿里云 3-4，已反转。
-# 回退只在「失败」时触发，慢但可用的源不会被跳过，所以最快的必须排首位。
-# 阿里云实测已近不可用（0.17MB/s ≈ 320 分钟，且样点会超时），仅作末位兜底。
-# 南大无 pytorch-wheels（404）。
 # SHA256 与字节数于打包时下载一次算得；install.iss 的 CUDA_SHA / ExternalSize
 # 硬编码同款，由 scripts/build_installer 打包前的一致性校验逐项核对防漂移。
 #
@@ -535,13 +568,10 @@ def _parse_wheel_tags(wheel: str) -> tuple[str, str]:
 
 
 TORCH_CUDA_PY_TAG, TORCH_CUDA_PLATFORM_TAG = _parse_wheel_tags(TORCH_CUDA_WHEEL)
-# URL 中 "+" 用 %2B 编码：官方源（S3/CloudFront）对字面 + 返回 403，此前
-# 官方回退源一直是坏的；SJTU/阿里云对两种形式均可（与 install.iss 一致）。
+# PyTorch 官方源路径中的加号必须编码为 %2B。
 TORCH_CUDA_WHEEL_ENC = TORCH_CUDA_WHEEL.replace("+", "%2B")
 TORCH_CUDA_URLS = [
     f"https://download.pytorch.org/whl/cu128/{TORCH_CUDA_WHEEL_ENC}",
-    f"https://mirrors.sjtug.sjtu.edu.cn/pytorch-wheels/cu128/{TORCH_CUDA_WHEEL_ENC}",
-    f"https://mirrors.aliyun.com/pytorch-wheels/cu128/{TORCH_CUDA_WHEEL_ENC}",
 ]
 
 
@@ -560,14 +590,6 @@ class CudaEngineRequirements(NamedTuple):
     sha256: str
     size: int
     urls: list[str]
-
-    @property
-    def py_tag(self) -> str:
-        return _parse_wheel_tags(self.wheel)[0]
-
-    @property
-    def platform_tag(self) -> str:
-        return _parse_wheel_tags(self.wheel)[1]
 
 
 # Windows 的 sys.platform 恒为 "win32"——32 位、x64 与 ARM64 都是；只看它会把
@@ -625,7 +647,8 @@ def cuda_engine_requirements(platform_str: str | None = None,
         f"{TORCH_CUDA_PY_TAG}/{TORCH_CUDA_PLATFORM_TAG} 一款 wheel（{TORCH_CUDA_WHEEL}），"
         f"当前环境不匹配：{'；'.join(need)}。"
         "CPU 引擎不受影响，可直接用（速度较慢）。若要 GPU 加速，二选一："
-        f"① 装官方安装包（内置 Python {py_ver} + CPU torch，CUDA 引擎在安装时勾选下载）；"
+        f"① 装官方安装包（内置 Python {py_ver} + CPU torch，"
+        "CUDA 引擎在应用内「设置 → 推理引擎」按需下载）；"
         f"② 在 Python {py_ver} 的 64 位 x64 Windows 环境里，"
         "改用 PyPI 装对应 CUDA 版 torch："
         "pip install torch --index-url https://download.pytorch.org/whl/cu128"
@@ -648,15 +671,114 @@ def _wheel_sha_sidecar(wheel: Path) -> Path:
     return wheel.with_name(wheel.name + ".sha256")
 
 
-def _cuda_wheel_cached(wheel: Path, expected_sha: str) -> bool:
-    """wheel 在且侧车记录的 sha 等于本次期望 → 不必再下载。"""
+def _cuda_wheel_cached(wheel: Path, expected_sha: str, expected_size: int) -> bool:
+    """缓存 wheel 校验：必须大小匹配、侧车一致且 SHA256 实测通过才复用。"""
     if not wheel.is_file():
         return False
     try:
+        stat = wheel.stat()
         recorded = _wheel_sha_sidecar(wheel).read_text(encoding="utf-8").strip()
     except OSError:
         return False
-    return recorded == expected_sha
+    if expected_size > 0 and stat.st_size != expected_size:
+        return False
+    parts = recorded.split(":")
+    if len(parts) == 3:
+        sha, size_s, mtime_s = parts
+        if sha != expected_sha or size_s != str(stat.st_size) or mtime_s != str(stat.st_mtime_ns):
+            return False
+    elif recorded != expected_sha:
+        return False
+    return sha256_of(wheel) == expected_sha
+
+
+def cuda_uninstall_pending(base: Path | None = None) -> bool:
+    """CUDA 引擎是否已标记待重启后清理。"""
+    base = Path(base) if base else repo_root()
+    return (base / "torch_cuda" / ".pending_uninstall").exists()
+
+
+def cuda_torch_disk_size(base: Path | None = None) -> int:
+    """计算 torch_cuda 与 torch_cuda.partial 目录当前占用字节数。"""
+    base = Path(base) if base else repo_root()
+    total = 0
+    for folder in (base / "torch_cuda", base / "torch_cuda.partial"):
+        if not folder.is_dir():
+            continue
+        for root, _, filenames in os.walk(folder):
+            root_path = Path(root)
+            for fn in filenames:
+                with contextlib.suppress(OSError):
+                    total += (root_path / fn).stat().st_size
+    return total
+
+
+def _reset_torch_ini_from_cuda(base: Path) -> None:
+    """把 torch.ini 中的 use=cuda 复位为 use=auto（保留其它行）。"""
+    ini = base / "torch.ini"
+    if not ini.is_file():
+        return
+    try:
+        lines = ini.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    changed = False
+    updated: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("use=") and stripped[4:].strip() == "cuda":
+            updated.append("use=auto")
+            changed = True
+        else:
+            updated.append(line)
+    if changed:
+        with contextlib.suppress(OSError):
+            ini.write_text("\n".join(updated) + "\n", encoding="utf-8")
+
+
+def _clean_cuda_wheel_cache() -> None:
+    cache_dir = Path(tempfile.gettempdir()) / "uvr-lite"
+    if not cache_dir.is_dir():
+        return
+    for path in cache_dir.glob(f"{TORCH_CUDA_WHEEL}*"):
+        with contextlib.suppress(OSError):
+            if path.is_file():
+                path.unlink(missing_ok=True)
+
+
+def uninstall_cuda_torch(base: Path | None = None) -> str:
+    """卸载 CUDA 推理引擎：返回 "removed" / "pending_restart" / "not_installed"。
+
+    总是清理 torch_cuda.partial 与临时目录中的 wheel 缓存。
+    若当前进程尚未加载 CUDA 版 torch（未导入 torch 或仅导入 CPU 版），
+    立即删除 torch_cuda 并刷新 sys.path；否则删除 `.complete` 并写入
+    `.pending_uninstall`，由下次启动前 `_torch_dir()` 清理。
+    """
+    base = Path(base) if base else repo_root()
+    dest = base / "torch_cuda"
+    partial = base / "torch_cuda.partial"
+    shutil.rmtree(partial, ignore_errors=True)
+    _clean_cuda_wheel_cache()
+    if not dest.exists():
+        return "not_installed"
+
+    with contextlib.suppress(OSError):
+        _cuda_complete_marker(dest).unlink(missing_ok=True)
+    _reset_torch_ini_from_cuda(base)
+
+    can_remove_now = "torch" not in sys.modules or loaded_torch_is_cpu_only()
+    if can_remove_now:
+        try:
+            shutil.rmtree(dest)
+        except OSError as e:
+            _log().warning("CUDA 引擎目录被占用，转为重启后清理: %s: %s", dest, e)
+        else:
+            refresh_torch_paths()
+            return "removed"
+
+    with contextlib.suppress(OSError):
+        (dest / ".pending_uninstall").write_text("", encoding="utf-8")
+    return "pending_restart"
 
 
 def cuda_torch_installed(base: Path | None = None) -> bool:
@@ -665,9 +787,12 @@ def cuda_torch_installed(base: Path | None = None) -> bool:
     新安装：`torch_cuda/.complete` 与 `torch/__init__.py` 都在。
     旧的完整安装没有标记：`torch/__init__.py` 与 `torch/version.py` 都在则视为
     已安装，并补写 `.complete`（避免用户重下 3.3GB）。只有残缺目录
-    （有 `__init__.py` 但没有 `version.py`，或正式目录缺关键文件）不算已安装。
+    （有 `__init__.py` 但没有 `version.py`，或正式目录缺关键文件）或已标记
+    待卸载（`.pending_uninstall`）不算已安装。
     """
     base = Path(base) if base else repo_root()
+    if cuda_uninstall_pending(base):
+        return False
     dest = base / "torch_cuda"
     init_py = dest / "torch" / "__init__.py"
     marker = _cuda_complete_marker(dest)
@@ -695,7 +820,8 @@ def cuda_engine_supported(platform_str: str | None = None, version_info=None,
 
 
 def cuda_engine_block_reason(platform_str: str | None = None, version_info=None,
-                             machine: str | None = None, pointer_size: int | None = None) -> str:
+                             machine: str | None = None, pointer_size: int | None = None,
+                             lang: str = "zh") -> str:
     """环境不匹配时的**完整**原因说明（含「怎么办」①②）；环境可用时返回空串。
 
     UI 状态栏只截首句，完整文案进 tooltip。UI 不去跨模块 except 异常类：本模块
@@ -707,7 +833,34 @@ def cuda_engine_block_reason(platform_str: str | None = None, version_info=None,
         cuda_engine_requirements(platform_str=platform_str, version_info=version_info,
                                  machine=machine, pointer_size=pointer_size)
     except CudaEngineUnsupportedError as e:
-        return str(e)
+        if lang != "en":
+            return str(e)
+        plat = sys.platform if platform_str is None else platform_str
+        version = sys.version_info if version_info is None else version_info
+        arch = platform.machine() if machine is None else machine
+        bits = struct.calcsize("P") if pointer_size is None else pointer_size
+        running_py_tag = f"cp{version[0]}{version[1]}"
+        py_ver = f"{TORCH_CUDA_PY_TAG[2]}.{TORCH_CUDA_PY_TAG[3:]}"
+        reasons = [f"requires 64-bit x64 Windows + Python {py_ver} ({TORCH_CUDA_PY_TAG})"]
+        if plat != "win32":
+            reasons.append(f"current OS is not Windows (sys.platform={plat})")
+        if arch.lower() not in _X64_MACHINES:
+            reasons.append(f"current architecture is {arch} (not x64)")
+        if bits != 8:
+            reasons.append(f"current interpreter is {bits * 8}-bit")
+        if running_py_tag != TORCH_CUDA_PY_TAG:
+            reasons.append(f"current Python is {version[0]}.{version[1]} ({running_py_tag})")
+        return (
+            f"The built-in CUDA engine only provides {TORCH_CUDA_PY_TAG}/"
+            f"{TORCH_CUDA_PLATFORM_TAG} ({TORCH_CUDA_WHEEL}); "
+            f"environment mismatch: {'; '.join(reasons)}. "
+            "The CPU engine still works (slower). For GPU acceleration, either: "
+            f"(1) use the official installer (bundles Python {py_ver} + CPU torch, "
+            "with on-demand CUDA download in Settings); or "
+            f"(2) in a 64-bit x64 Windows Python {py_ver} environment, "
+            "install cu128 torch via PyPI: "
+            "pip install torch --index-url https://download.pytorch.org/whl/cu128"
+        )
     return ""
 
 
@@ -744,7 +897,7 @@ def install_cuda_torch(base: Path | None = None,
     """下载并安装 CUDA 推理引擎到 {base}/torch_cuda（与应用同目录）。
 
     流程：已安装则直接返回 → 环境匹配检查 → wheel 已在且侧车 sha 匹配则跳过
-    下载，否则 _download（多段并发 + 断点续传 + 镜像回退）→ SHA256 校验
+    下载，否则 _download（多段并发 + 断点续传）→ SHA256 校验
     （不匹配删缓存并报错，消息含完整哈希与 URL；通过后把期望 sha 写到 wheel
     旁的侧车）→ 解压到 {base}/torch_cuda.partial（不先建正式目录）→ 裁剪
     .lib/include/bin → 换成正式目录，最后写 torch_cuda/.complete。
@@ -785,10 +938,13 @@ def install_cuda_torch(base: Path | None = None,
         download_total = total
         return True if progress_callback is None else progress_callback(done, total)
 
-    if _cuda_wheel_cached(wheel, req.sha256):
+    if _cuda_wheel_cached(wheel, req.sha256, req.size):
         print(f"CUDA wheel 已校验，跳过下载: {wheel.name}")
     else:
-        print(f"下载 CUDA 推理引擎（{req.wheel}，约 3.3 GB，多段并行 + 镜像回退）…")
+        if wheel.exists() or sidecar.exists():
+            wheel.unlink(missing_ok=True)
+            sidecar.unlink(missing_ok=True)
+        print(f"下载 CUDA 推理引擎（{req.wheel}，约 3.3 GB，多段并行）…")
         _download(req.urls, wheel, _track_download)
         actual = sha256_of(wheel)
         if actual != req.sha256:
@@ -800,7 +956,10 @@ def install_cuda_torch(base: Path | None = None,
             raise RuntimeError(
                 f"SHA256 校验失败: 期望 {req.sha256}，实际 {actual}。"
                 f"下载源可能已变更，请检查 {sources}")
-        sidecar.write_text(req.sha256, encoding="utf-8")
+        stat = wheel.stat()
+        sidecar.write_text(
+            f"{req.sha256}:{stat.st_size}:{stat.st_mtime_ns}", encoding="utf-8",
+        )
 
     # 解压到临时目录，成功后再换成正式 torch_cuda。先建正式目录再往里解，
     # 中断时 torch/__init__.py 会先落盘，cuda_torch_installed() 会误判已就绪。
@@ -824,8 +983,10 @@ def install_cuda_torch(base: Path | None = None,
                     last_report = done
                     if not progress_callback(done, total):
                         raise InterruptedError("解压已取消")
-            if progress_callback is not None and last_report < total:
-                progress_callback(total, total)
+            if (progress_callback is not None
+                    and (last_report < total or last_report == offset)
+                    and not progress_callback(total, total)):
+                raise InterruptedError("解压已取消")
         _prune_torch_install(partial)
         if dest.exists():
             shutil.rmtree(dest)

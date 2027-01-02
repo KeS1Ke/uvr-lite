@@ -14,11 +14,13 @@ torch 二进制切换（安装目录内 CPU / CUDA 两套 torch，独立目录�
   使用环境中已安装的 torch。
 """
 
+import importlib
 import os
+import shutil
 import sys
 from pathlib import Path
 
-__version__ = "0.1.9"
+__version__ = "0.3.0"
 
 
 def _base_dir() -> Path:
@@ -37,13 +39,28 @@ def _base_dir() -> Path:
     raise RuntimeError(f"无法定位 uvr-lite 根目录（{f}）")
 
 
+def _is_complete_cuda_dir(cand: Path) -> bool:
+    """CUDA 目录已完整安装且未标记待卸载。"""
+    if (cand / ".pending_uninstall").exists():
+        return False
+    if not (cand / "torch" / "__init__.py").is_file():
+        return False
+    return (cand / ".complete").is_file() or (cand / "torch" / "version.py").is_file()
+
+
 def _torch_dir() -> Path | None:
     """解析应使用的 torch 目录；无则返回 None（用环境已装 torch）。
 
-    优先级：环境变量 UVR_TORCH（CLI 临时指定）> torch.ini（UI 持久选择）。
-    mode 取值 cpu / cuda / auto（auto 优先 cuda，无则 cpu）。
+    优先级：环境变量 UVR_TORCH> torch.ini（UI 持久选择）。
+    mode 取值 cpu / cuda / auto（auto 优先完整 cuda，无则回退 cpu）。
+    若 torch_cuda 存在 `.pending_uninstall` 标记，先在加载 torch 前清理目录。
     """
     base = _base_dir()
+    cuda_dir = base / "torch_cuda"
+    cpu_dir = base / "torch_cpu"
+    if (cuda_dir / ".pending_uninstall").exists():
+        shutil.rmtree(cuda_dir, ignore_errors=True)
+
     mode = os.environ.get("UVR_TORCH", "")
     if not mode:
         ini = base / "torch.ini"
@@ -55,12 +72,9 @@ def _torch_dir() -> Path | None:
                         mode = line[4:].strip()
             except OSError:
                 pass
-    if mode == "cuda":
-        cand = base / "torch_cuda"
-    elif mode == "cpu":
-        cand = base / "torch_cpu"
-    else:  # auto / 未配置：有 cuda 目录则优先（无显卡时 torch 自动回退 CPU）
-        cand = base / "torch_cuda" if (base / "torch_cuda").exists() else base / "torch_cpu"
+    cuda_ready = _is_complete_cuda_dir(cuda_dir)
+    # cuda / auto / 未配置：有完整 cuda 目录则优先，否则回退 cpu
+    cand = cuda_dir if mode != "cpu" and cuda_ready else cpu_dir
     if cand.exists():
         return cand
     return None
@@ -98,16 +112,29 @@ def _apply_torch_paths(selected: Path | None) -> None:
     _managed_paths = [str(path) for path in ordered]
 
 
+def refresh_torch_paths() -> bool:
+    """若本进程尚未导入 torch，按最新 torch.ini 与磁盘状态热刷新 sys.path。
+
+    返回 True 表示已立即生效（无需重启）；返回 False 表示 torch 已在进程内
+    加载过（C 扩展无法热卸载，需重启 uvr-lite 生效）。
+    """
+    global _torch_dir_
+    if "torch" in sys.modules:
+        return False
+    _torch_dir_ = _torch_dir()
+    _apply_torch_paths(_torch_dir_)
+    importlib.invalidate_caches()
+    return True
+
+
+def loaded_torch_is_cpu_only() -> bool:
+    """当前进程是否已加载了不含 CUDA 支持的 torch（用于提前拦截并提示重启）。"""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return False
+    version = getattr(torch_mod, "version", None)
+    return getattr(version, "cuda", None) is None
+
+
 _torch_dir_ = _torch_dir()
 _apply_torch_paths(_torch_dir_)
-
-
-def set_torch_mode(mode: str) -> None:
-    """运行时切换 torch 二进制（CLI 用：解析 --device 后、import engine 前调用）。"""
-    global _torch_dir_
-    os.environ["UVR_TORCH"] = mode
-    new = _torch_dir()
-    if new is None:
-        return
-    _apply_torch_paths(new)
-    _torch_dir_ = new

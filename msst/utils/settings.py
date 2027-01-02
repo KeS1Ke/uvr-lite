@@ -142,6 +142,9 @@ def get_model_from_config(model_type: str, config_path: str) -> Tuple[nn.Module,
     elif model_type == 'bs_conformer':
         from models.bs_roformer import BSConformer
         model = BSConformer(**dict(config.model))
+    elif model_type == 'scnet':
+        from models.scnet import SCNet
+        model = SCNet(**dict(config.model))
     else:
         raise ValueError(f"Unknown model type: {model_type}")
 

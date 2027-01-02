@@ -28,7 +28,7 @@ torch.load 后 load_state_dict 会自动上转回 fp32，内存/速度均不变�
     用 safetensors.torch.load_file 加载，天然防任意代码执行），加载更快
 
 发布：瘦身版上传到自己的 GitHub Releases，更新 uvr_lite/models.py 注册表
-（ckpt_url + sha256 + filename；mirror 必须与主源内容一致——同 hash）。
+（ckpt_url + sha256 + filename）。
 """
 
 import argparse
@@ -50,7 +50,10 @@ def _to_half_state_dict(ckpt: dict) -> tuple:
         sd = ckpt
         print("ckpt 本身即 state_dict")
     n_params = sum(v.numel() for v in sd.values() if isinstance(v, torch.Tensor))
-    sd16 = {k: v.half() if isinstance(v, torch.Tensor) else v for k, v in sd.items()}
+    sd16 = {
+        k: v.half() if isinstance(v, torch.Tensor) and v.is_floating_point() else v
+        for k, v in sd.items()
+    }
     return sd16, n_params
 
 
@@ -77,7 +80,8 @@ def strip_ckpt(src: Path, dst: Path, fmt: str = "ckpt") -> None:
     src_mb = src.stat().st_size / 1e6
     dst_mb = dst.stat().st_size / 1e6
     print(f"完成: {src.name}（{src_mb:.0f} MB，{n_params / 1e6:.1f}M 参数）")
-    print(f"  → {dst}（{dst_mb:.0f} MB，减 {src_mb - dst_mb:.0f} MB / {(1 - dst_mb / src_mb) * 100:.0f}%）")
+    pct = (1 - dst_mb / src_mb) * 100
+    print(f"  → {dst}（{dst_mb:.0f} MB，减 {src_mb - dst_mb:.0f} MB / {pct:.0f}%）")
     sha = hashlib.sha256(dst.read_bytes()).hexdigest()
     print(f"  sha256: {sha}")
 

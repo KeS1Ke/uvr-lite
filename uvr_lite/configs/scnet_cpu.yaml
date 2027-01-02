@@ -1,0 +1,27 @@
+audio:
+  chunk_size: 485100
+  num_channels: 2
+  sample_rate: 44100
+model:
+  sources: [drums, bass, other, vocals]
+  audio_channels: 2
+  dims: [4, 32, 64, 128]
+  nfft: 4096
+  hop_size: 1024
+  win_size: 4096
+  normalized: true
+  band_SR: [0.175, 0.392, 0.433]
+  band_stride: [1, 4, 16]
+  band_kernel: [3, 4, 16]
+  conv_depths: [3, 2, 1]
+  compress: 4
+  conv_kernel: 3
+  num_dplayer: 6
+  expand: 1
+training:
+  instruments: [drums, bass, other, vocals]
+  use_amp: true
+inference:
+  batch_size: 4
+  num_overlap: 2
+  normalize: true
