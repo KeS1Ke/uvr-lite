@@ -16,6 +16,8 @@ from PySide6.QtCore import QObject, Signal
 
 from ..log import log_exception
 from ..models import DEFAULT_MODEL
+from ..native import run_batch
+from .i18n import LANG_ZH, tr
 from .progress import ProgressTracker
 
 
@@ -24,8 +26,7 @@ class SeparationParams:
     """UI 表单 → SeparationWorker 的参数（替代原先手拼的 dict）。
 
     字段名即引擎调用契约的一部分，默认值与 UI 表单的初始值一致；
-    batch_size / num_overlap 为 None 时引擎回落模型自带配置（UI 的
-    0 值已转成 None）。
+    batch_size 为 None 时引擎回落模型自带配置（UI 的 0 值已转成 None）。
     """
 
     model_name: str = DEFAULT_MODEL
@@ -34,7 +35,6 @@ class SeparationParams:
     pcm: str = "PCM_24"
     bigshifts: int = 1
     batch_size: int | None = None
-    num_overlap: int | None = None
     tta: bool = False
 
 
@@ -58,15 +58,17 @@ class SeparationWorker(QObject):
     precheck_ready = Signal(object)    # 将要分离的原始下标列表；空则不加载模型
     all_finished = Signal(int, int, bool)  # 成功数, 失败数, 是否取消
 
-    def __init__(self, files: list[Path], out_dir: str, params: SeparationParams):
+    def __init__(self, files: list[Path], out_dir: str, params: SeparationParams,
+                 lang: str = LANG_ZH):
         super().__init__()
         self.files = files
         self.out_dir = out_dir
         self.params = params
+        self.lang = lang
         self._cancel = False
         self._cur_idx = 0
         self._job_total = 0
-        self._tracker = ProgressTracker(params.bigshifts)
+        self._tracker = ProgressTracker(params.bigshifts, tta=params.tta)
 
     def cancel(self) -> None:
         self._cancel = True
@@ -90,7 +92,7 @@ class SeparationWorker(QObject):
                 from .files import precheck_audio
             except Exception as e:
                 log_exception("预检模块导入失败")
-                msg = friendly_error(e)
+                msg = friendly_error(e, self.lang)
                 for idx in range(len(self.files)):
                     self.file_failed.emit(idx, msg)
                 finish(0, len(self.files), False)
@@ -123,7 +125,7 @@ class SeparationWorker(QObject):
                 from ..engine import CancelledError, Separator
             except Exception as e:
                 log_exception(f"加载引擎失败: {self.params.model_name}")
-                msg = friendly_error(e)
+                msg = friendly_error(e, self.lang)
                 for compact in range(len(ok_idx)):
                     self.file_failed.emit(compact, msg)
                 finish(0, len(ok_idx), False)
@@ -131,31 +133,33 @@ class SeparationWorker(QObject):
 
             total = len(ok_idx)
             self._job_total = total
+            self.progress.emit("load", 0, 1, 0, total, 0)
             try:
                 sep = Separator(
                     model_name=self.params.model_name,
                     device=self.params.device,
                     batch_size=self.params.batch_size,
-                    num_overlap=self.params.num_overlap,
                     verbose=False,
                 )
             except Exception as e:
                 # 引擎加载失败（权重损坏/CUDA 不可用等）没有控制台可看 traceback，
                 # 先落盘再按原样上报给用户（信号语义不变）
                 log_exception(f"加载模型失败: {self.params.model_name}")
-                msg = friendly_error(e)
+                msg = friendly_error(e, self.lang)
                 for compact in range(total):
                     self.file_failed.emit(compact, msg)
                 finish(0, total, False)
                 return
-            for compact, src_idx in enumerate(ok_idx):
+
+            def process(compact):
+                src_idx = ok_idx[compact]
                 self._cur_idx = compact
                 f = self.files[src_idx]
                 # 每文件重置 tracker：_pass_done 残留会导致下一文件 chunk 从 50% 起算、
                 # infer 回调再把进度打回（进度条回跳）
-                self._tracker = ProgressTracker(self.params.bigshifts)
+                self._tracker = ProgressTracker(self.params.bigshifts, tta=self.params.tta)
                 if self._cancel:
-                    break
+                    return 2
                 try:
                     written = sep.separate(
                         str(f), str(self.out_dir),
@@ -165,15 +169,17 @@ class SeparationWorker(QObject):
                         tta=self.params.tta,
                         progress_callback=self._on_progress,
                     )
-                    ok += 1
                     self.file_done.emit(compact, written)
+                    return 0
                 except CancelledError:
                     self._cancel = True
-                    break
+                    return 2
                 except Exception as e:
-                    failed += 1
                     log_exception(f"分离失败（第 {compact + 1}/{total} 个）: {f}")
-                    self.file_failed.emit(compact, friendly_error(e))
+                    self.file_failed.emit(compact, friendly_error(e, self.lang))
+                    return 1
+
+            ok, failed = run_batch(total, process)
             finish(ok, failed, self._cancel)
         except Exception:
             log_exception("分离任务异常退出")
@@ -198,11 +204,13 @@ class CombineWorker(QObject):
     file_failed = Signal(int, str)     # file_idx, 错误信息
     all_finished = Signal(int, int, bool)  # 成功数, 失败数, 是否取消
 
-    def __init__(self, pairs: list[tuple[Path, Path]], out_dir: str, params: CombineParams):
+    def __init__(self, pairs: list[tuple[Path, Path]], out_dir: str, params: CombineParams,
+                 lang: str = LANG_ZH):
         super().__init__()
         self.pairs = pairs
         self.out_dir = out_dir
         self.params = params
+        self.lang = lang
         self._cancel = False
         self._cur_idx = 0
         self._tracker = ProgressTracker()
@@ -229,7 +237,7 @@ class CombineWorker(QObject):
                 from ..mix import combine
             except Exception as e:
                 log_exception("合成模块导入失败")
-                msg = friendly_error(e)
+                msg = friendly_error(e, self.lang)
                 total = len(self.pairs)
                 for idx in range(total):
                     self.file_failed.emit(idx, msg)
@@ -237,11 +245,13 @@ class CombineWorker(QObject):
                 return
 
             total = len(self.pairs)
-            for idx, (vocals, instrumental) in enumerate(self.pairs):
+
+            def process(idx):
+                vocals, instrumental = self.pairs[idx]
                 self._cur_idx = idx
                 self._tracker = ProgressTracker()  # 每对重置，进度不回跳
                 if self._cancel:
-                    break
+                    return 2
                 try:
                     written = combine(
                         str(vocals), str(instrumental), str(self.out_dir),
@@ -253,15 +263,17 @@ class CombineWorker(QObject):
                         verbose=False,
                         progress_callback=self._on_progress,
                     )
-                    ok += 1
                     self.file_done.emit(idx, [str(written)])
+                    return 0
                 except CancelledError:
                     self._cancel = True
-                    break
+                    return 2
                 except Exception as e:
-                    failed += 1
                     log_exception(f"合成失败（第 {idx + 1}/{total} 对）: {vocals}")
-                    self.file_failed.emit(idx, friendly_error(e))
+                    self.file_failed.emit(idx, friendly_error(e, self.lang))
+                    return 1
+
+            ok, failed = run_batch(total, process)
             finish(ok, failed, self._cancel)
         except Exception:
             log_exception("合成任务异常退出")
@@ -288,10 +300,11 @@ class _DownloadWorker(QObject):
     progress = Signal(object, object)   # done_bytes, total_bytes
     finished = Signal(bool, str)  # 是否成功, 错误/取消信息
 
-    _cancelled_text = "已取消（断点续传，可随时重新下载）"
+    _cancelled_key = "err.dl_cancelled"
 
-    def __init__(self):
+    def __init__(self, lang: str = LANG_ZH):
         super().__init__()
+        self.lang = lang
         self._cancel = False
 
     def cancel(self) -> None:
@@ -299,18 +312,18 @@ class _DownloadWorker(QObject):
 
     def run(self) -> None:
         try:
-            self._install()
+            result = self._install()
         except InterruptedError:
             # 取消是用户主动行为，不是故障：不写日志（正常路径不该有噪声）
-            self.finished.emit(False, self._cancelled_text)
+            self.finished.emit(False, tr(self._cancelled_key, self.lang))
         except Exception as e:
             # 下载失败的详细原因（哪个源、第几次重试）落盘，UI 只显示一行摘要
             log_exception(f"下载任务失败: {type(self).__name__}")
             self.finished.emit(False, str(e))
         else:
-            self.finished.emit(True, "")
+            self.finished.emit(True, str(result or ""))
 
-    def _install(self) -> None:
+    def _install(self) -> str | None:
         raise NotImplementedError
 
     def _cb(self, done: int, total: int) -> bool:
@@ -319,12 +332,12 @@ class _DownloadWorker(QObject):
 
 
 class ModelDownloadWorker(_DownloadWorker):
-    """模型权重下载任务（复用 ensure_model：断点续传 + 多源回退 + SHA256）。"""
+    """模型权重下载任务（复用 ensure_model：断点续传 + SHA256）。"""
 
-    _cancelled_text = "已取消（支持断点续传，可随时重新下载）"
+    _cancelled_key = "err.model_dl_cancelled"
 
-    def __init__(self, model_name: str):
-        super().__init__()
+    def __init__(self, model_name: str, lang: str = LANG_ZH):
+        super().__init__(lang=lang)
         self.model_name = model_name
 
     def _install(self) -> None:
@@ -334,14 +347,14 @@ class ModelDownloadWorker(_DownloadWorker):
 
 
 class CudaTorchWorker(_DownloadWorker):
-    """CUDA 推理引擎下载安装任务（复用 install_cuda_torch：断点续传 + 镜像回退 + SHA256）。
+    """CUDA 推理引擎下载安装任务（复用 install_cuda_torch：断点续传 + SHA256）。
 
     进度回调贯穿下载与解压阶段（累计尺度单调递增，进度条不回跳）；可取消
     （wheel 缓存保留，下次直接从解压开始）。
     """
 
-    def __init__(self, base: Path):
-        super().__init__()
+    def __init__(self, base: Path, lang: str = LANG_ZH):
+        super().__init__(lang=lang)
         self.base = Path(base)
 
     def _install(self) -> None:
@@ -350,8 +363,44 @@ class CudaTorchWorker(_DownloadWorker):
         install_cuda_torch(self.base, progress_callback=self._cb)
 
 
-def friendly_error(e: Exception) -> str:
-    """把异常转成非专业用户可读的中文信息。
+class UpdateCheckWorker(QObject):
+    """后台检查 GitHub Releases 最新版本（不阻塞主界面）。"""
+
+    checked = Signal(object, str)  # UpdateInfo | None, error_text
+
+    def __init__(self, timeout: float = 15.0):
+        super().__init__()
+        self.timeout = timeout
+
+    def run(self) -> None:
+        try:
+            from ..updater import check_for_update
+
+            info = check_for_update(timeout=self.timeout)
+        except Exception as e:
+            self.checked.emit(None, str(e))
+        else:
+            self.checked.emit(info, "")
+
+
+class UpdateDownloadWorker(_DownloadWorker):
+    """后台下载覆盖更新安装器（流式 + 断点续传 + SHA256 校验）。"""
+
+    _cancelled_key = "err.update_dl_cancelled"
+
+    def __init__(self, info, lang: str = LANG_ZH):
+        super().__init__(lang=lang)
+        self.info = info
+
+    def _install(self) -> str:
+        from ..updater import download_update
+
+        dest = download_update(self.info, progress_callback=self._cb)
+        return str(dest)
+
+
+def friendly_error(e: Exception, lang: str = LANG_ZH) -> str:
+    """把异常转成非专业用户可读的信息。
 
     audioread 导入失败必须留在这里，不能冒出 worker.run()。
     """
@@ -363,12 +412,14 @@ def friendly_error(e: Exception) -> str:
         no_backend = ()
     try:
         if no_backend and isinstance(e, no_backend):
-            return "音频解码失败：文件可能损坏或格式不受支持"
+            return tr("err.no_backend", lang)
     except Exception:
         pass
     try:
         msg = str(e).strip()
     except Exception:
         msg = ""
+    if isinstance(e, AssertionError) and "not compiled with cuda enabled" in msg.lower():
+        return tr("err.torch_no_cuda", lang)
     name = type(e).__name__
     return f"{name}: {msg}" if msg else name

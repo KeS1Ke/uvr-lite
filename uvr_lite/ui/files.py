@@ -1,13 +1,12 @@
 """输入文件扫描：文件夹添加方式的音频文件发现。
 
-后缀表与扫描实现已上移到 ``uvr_lite.audio_io``（CLI 批量合成共用同一来源，
+后缀表与扫描实现已上移到 ``uvr_lite.audio_io``（批量合成共用同一来源，
 避免两份扩展名表漂移），这里保留旧导入路径（main/测试从本模块导入）。
 """
 
 from collections.abc import Iterable
 from pathlib import Path
 
-from ..audio_io import AUDIO_EXTS as AUDIO_EXTS
 from ..audio_io import is_audio as is_audio
 from ..audio_io import scan_audio_files as scan_audio_files
 

@@ -1,8 +1,4 @@
-"""桌面界面的视觉令牌与 Qt 样式。
-
-Qt 样式表不支持 oklch() 与 var()。颜色只在下方令牌里写一次，
-样式字符串引用这些名字。数值是对应 OKLCH 的 sRGB 十六进制。
-"""
+"""Palette and Qt styles for the desktop workspace."""
 
 from pathlib import Path
 
@@ -11,38 +7,28 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 _RES = Path(__file__).resolve().parent / "resources"
 
-# --color-paper      oklch(16% 0.012 60)
-# --color-paper-2    oklch(21% 0.014 60)
-# --color-paper-3    oklch(13% 0.010 60)
-# --color-ink        oklch(93% 0.012 80)
-# --color-ink-2      oklch(74% 0.022 70)
-# --color-rule       oklch(34% 0.016 60)
-# --color-accent     oklch(78% 0.120 75)
-# --color-accent-2   oklch(84% 0.110 80)   hover
-# --color-accent-3   oklch(68% 0.120 70)   pressed
-# --color-accent-ink oklch(22% 0.030 60)
-# --color-focus      oklch(78% 0.120 75)
 TOKENS = {
-    "paper": "#1C1916",
-    "paper_2": "#2A251F",
-    "paper_3": "#161310",
-    "paper_hover": "#342E28",
-    "ink": "#F4EFE6",
-    "ink_2": "#B7AA9A",
-    "ink_disabled": "#7A7268",
-    "rule": "#4A433B",
-    "accent": "#E6B15A",
-    "accent_hover": "#F0C27A",
-    "accent_pressed": "#C9953E",
-    "accent_ink": "#2C2418",
-    "accent_wash": "#3A2E1C",
-    "focus": "#E6B15A",
+    "paper": "#10131A",
+    "paper_2": "#1A1F29",
+    "paper_3": "#131822",
+    "paper_hover": "#30394A",
+    "ink": "#F2F4F8",
+    "ink_2": "#A9B3C5",
+    "ink_disabled": "#79859B",
+    "rule": "#394457",
+    "accent": "#FFBE6C",
+    "accent_hover": "#FFD194",
+    "accent_pressed": "#EE9B4C",
+    "accent_ink": "#211C17",
+    "accent_wash": "#39302B",
+    "focus": "#E6A95D",
 }
 
 
 def _qss() -> str:
     t = TOKENS
     chevron = (_RES / "chevron.svg").as_posix()
+    up = (_RES / "up.svg").as_posix()
     check = (_RES / "check.svg").as_posix()
     return f"""
     QMainWindow {{
@@ -59,28 +45,105 @@ def _qss() -> str:
     QLabel#status {{
         color: {t["ink_2"]};
     }}
-    QLabel#dropHint {{
-        color: {t["ink_2"]};
-        background: {t["paper_3"]};
-        border-radius: 8px;
-        padding: 24px;
+    QLabel#brand {{
+        color: {t["ink"]};
+        font: bold 23px "Segoe UI";
     }}
-
-    QGroupBox {{
+    QLabel#note {{
+        color: {t["ink_2"]};
+        padding: 3px 0;
+    }}
+    QLabel#note[warn="true"] {{
+        color: {t["accent"]};
+    }}
+    QScrollArea#settingsScroll {{
+        background: transparent;
+        border: none;
+    }}
+    QScrollArea#settingsScroll > QWidget > QWidget {{
+        background: transparent;
+    }}
+    QScrollBar:vertical {{
+        background: {t["paper"]};
+        width: 8px;
+        margin: 0;
+    }}
+    QScrollBar::handle:vertical {{
+        background: {t["rule"]};
+        border-radius: 4px;
+        min-height: 24px;
+    }}
+    QScrollBar::handle:vertical:hover {{
+        background: {t["ink_disabled"]};
+    }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+        height: 0;
+    }}
+    QTableWidget#modelsTable {{
+        background: {t["paper_3"]};
+        color: {t["ink"]};
+        border: 1px solid #272F3C;
+        border-radius: 8px;
+        gridline-color: #272F3C;
+        outline: 0;
+    }}
+    QTableWidget#modelsTable::item {{
+        padding: 4px 8px;
+        color: {t["ink"]};
+    }}
+    QTableWidget#modelsTable QHeaderView::section {{
         background: {t["paper_2"]};
         color: {t["ink_2"]};
         border: none;
-        border-radius: 10px;
-        padding: 8px 0 0 0;
+        border-bottom: 1px solid {t["rule"]};
+        padding: 6px 8px;
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    QTableWidget#modelsTable QPushButton {{
+        padding: 3px 10px;
+        min-height: 20px;
+        border-radius: 6px;
+        font-size: 12px;
+    }}
+    QTableWidget#modelsTable QPushButton#quiet {{
+        border: 1px solid {t["rule"]};
+        color: {t["ink"]};
+    }}
+    QTableWidget#modelsTable QPushButton#quiet:hover {{
+        border-color: #56657F;
+        background: {t["paper_hover"]};
+    }}
+    QTableWidget#modelsTable QPushButton#quiet:disabled {{
+        border-color: #272F3C;
+        color: {t["ink_disabled"]};
+    }}
+    QTabBar#modeTabs::tab {{
+        padding: 9px 7px 9px 23px;
+        min-width: 24px;
+        margin: 0 3px;
+        border-bottom: 3px solid transparent;
+    }}
+    QTabBar#modeTabs::tab:selected {{
+        border-bottom-color: {t["accent"]};
+    }}
+    QTabBar#modeTabs::tab:hover:!selected {{
+        border-bottom-color: {t["rule"]};
+    }}
+    QGroupBox {{
+        background: {t["paper_2"]};
+        color: {t["ink"]};
+        border: 1px solid #272F3C;
+        border-radius: 14px;
+        padding-top: 26px;
+        font-size: 15px;
         font-weight: 600;
     }}
     QGroupBox::title {{
         subcontrol-origin: padding;
         subcontrol-position: top left;
-        left: 12px;
-        top: 0;
-        padding: 0;
-        color: {t["ink_2"]};
+        left: 18px;
+        top: 14px;
         background: transparent;
     }}
     QGroupBox#files[dragging="true"] {{
@@ -99,7 +162,8 @@ def _qss() -> str:
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{
         background: {t["paper_3"]};
         color: {t["ink"]};
-        border: 2px solid {t["paper_3"]};
+        border: 1px solid {t["rule"]};
+        min-height: 32px;
         border-radius: 6px;
         padding: 1px 8px;
         selection-background-color: {t["accent_wash"]};
@@ -114,6 +178,36 @@ def _qss() -> str:
     QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
         color: {t["ink_disabled"]};
         background: {t["paper_2"]};
+    }}
+    QSlider::groove:horizontal {{
+        height: 4px;
+        border-radius: 2px;
+        background: {t["rule"]};
+    }}
+    QSlider::sub-page:horizontal {{
+        background: {t["accent"]};
+        border-radius: 2px;
+    }}
+    QSlider::handle:horizontal {{
+        background: {t["accent"]};
+        width: 14px;
+        margin: -5px 0;
+        border-radius: 7px;
+    }}
+    QSpinBox::up-button, QDoubleSpinBox::up-button,
+    QSpinBox::down-button, QDoubleSpinBox::down-button {{
+        border: none;
+        width: 26px;
+    }}
+    QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+        image: url({up});
+        width: 10px;
+        height: 7px;
+    }}
+    QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+        image: url({chevron});
+        width: 10px;
+        height: 7px;
     }}
     QComboBox::drop-down {{
         border: none;
@@ -185,7 +279,8 @@ def _qss() -> str:
         color: {t["ink"]};
         border: 2px solid transparent;
         border-radius: 8px;
-        padding: 4px 12px;
+        padding: 6px 12px;
+        min-height: 18px;
     }}
     QPushButton:hover {{
         background: {t["paper_hover"]};
@@ -200,11 +295,20 @@ def _qss() -> str:
         color: {t["ink_disabled"]};
         background: {t["paper_3"]};
     }}
+    QPushButton#add {{
+        background: {t["accent_wash"]};
+        color: {t["accent"]};
+        font-weight: 600;
+    }}
+    QPushButton#add:hover {{
+        background: #4D3927;
+    }}
     QPushButton#primary {{
         background: {t["accent"]};
         color: {t["accent_ink"]};
         font-weight: 600;
-        padding: 5px 18px;
+        padding: 9px 32px;
+        font-size: 15px;
     }}
     QPushButton#primary:hover {{
         background: {t["accent_hover"]};
@@ -272,12 +376,20 @@ def _palette() -> QPalette:
     return pal
 
 
-def apply(app: QApplication, window: QWidget) -> None:
+def apply_font(app: QApplication, lang: str = "zh") -> None:
+    """Set UI font family order based on active language."""
+    font = QFont()
+    if lang == "en":
+        font.setFamilies(["Segoe UI", "Microsoft YaHei UI"])
+    else:
+        font.setFamilies(["Microsoft YaHei UI", "Segoe UI"])
+    font.setPixelSize(13)
+    app.setFont(font)
+
+
+def apply(app: QApplication, window: QWidget, lang: str = "zh") -> None:
     """Fusion 暗色底 + 主窗口样式。文件对话框仍走系统原生窗口。"""
     app.setStyle("Fusion")
     app.setPalette(_palette())
-    font = QFont()
-    font.setFamilies(["Microsoft YaHei UI", "Segoe UI"])
-    font.setPointSize(9)
-    app.setFont(font)
+    apply_font(app, lang)
     window.setStyleSheet(_qss())

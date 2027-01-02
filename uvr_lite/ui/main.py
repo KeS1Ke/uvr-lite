@@ -8,23 +8,48 @@ torch/引擎不在本模块导入（惰性加载见 ui/worker.py）：界面启�
 不付数以秒计的 torch 导入成本。
 """
 
+import math
 import os
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSettings, Qt, QThread, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtCore import (
+    QEvent,
+    QPointF,
+    QRectF,
+    QSettings,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -32,35 +57,79 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSlider,
     QSpinBox,
     QStackedWidget,
     QSystemTrayIcon,
+    QTabBar,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from .. import __version__
+from .. import __version__, loaded_torch_is_cpu_only, refresh_torch_paths
+from ..custom_models import (
+    SUPPORTED_CUSTOM_ARCHS,
+    get_custom_model,
+    import_custom_model,
+    infer_model_type,
+    is_custom_model,
+    list_custom_models,
+)
 from ..download import (
     cuda_engine_block_reason,
     cuda_engine_supported,
+    cuda_torch_disk_size,
     cuda_torch_installed,
+    cuda_uninstall_pending,
     model_file,
+    model_status,
     repo_root,
+    uninstall_cuda_torch,
+    uninstall_model,
 )
 from ..log import ensure_log_dir, get_logger, log_exception, log_hint, log_path
-from ..models import MODEL_REGISTRY
-from ..quality import (
-    QUALITY_CHOICES,
-    QUALITY_PRESETS,
-    QUALITY_STANDARD,
-    quality_from_overlap,
-    quality_overlap,
-)
+from ..models import DEFAULT_MODEL, MODEL_ORDER, MODELS, resolve_model_name
+from ..output_policy import OUTPUT_FORMATS, PCM_FORMATS
 from ..stems import StemPair, find_stem_pairs, pair_stems, split_stem
+from ..updater import (
+    GITHUB_REPO,
+    UPDATE_MODES,
+    UpdateInfo,
+    is_installed_app,
+    launch_overlay_installer,
+)
+from .desktop import (
+    TaskbarProgress,
+    detect_gpu_info,
+    recommended_model_key,
+    reveal_in_explorer,
+)
+from .dropzone import DropZone
 from .files import dedup_paths, is_audio, scan_audio_files
-from .progress import PHASE_CN, estimate_eta, summary_text
+from .i18n import (
+    LANG_CHOICES,
+    LANG_EN,
+    LANG_ZH,
+    detect_system_lang,
+    model_label,
+    normalize_lang,
+    tr,
+)
+from .progress import (
+    SpeedTracker,
+    estimate_eta,
+    format_duration,
+    format_speed,
+    phase_label,
+    summary_text,
+)
+from .theme import TOKENS, apply_font
 from .theme import apply as apply_theme
 from .worker import (
     CombineParams,
@@ -69,6 +138,8 @@ from .worker import (
     ModelDownloadWorker,
     SeparationParams,
     SeparationWorker,
+    UpdateCheckWorker,
+    UpdateDownloadWorker,
 )
 
 _ICON = Path(__file__).resolve().parent / "resources" / "uvr-lite.ico"
@@ -91,34 +162,180 @@ def _log_file_text() -> str:
         return ""
 
 
-MODEL_LABELS = {
-    "bs_roformer_ep317": "BS-RoFormer ep317（主力，推荐）",
-    "mel_band_karaoke": "Mel-Band RoFormer Karaoke（备选）",
-}
-# 全量安装包含 CPU/CUDA 两套 torch，应用内选择；mps 仅 macOS 无意义故不列出
 DEVICE_CHOICES = ["auto", "cpu", "cuda"]
-FORMAT_CHOICES = ["auto", "flac", "wav"]
+FORMAT_CHOICES = list(OUTPUT_FORMATS)
 
 # 功能模式：分离（引擎+模型）/ 合成（人声＋伴奏回混，纯 DSP）
 MODE_SEPARATE = 0
 MODE_COMBINE = 1
-MODE_CHOICES = ["人声/伴奏分离", "音轨合成（人声＋伴奏）"]
+MODE_SETTINGS = 2
 
-# 列表项状态前缀（显示在文件名前）
-_PREFIX_PENDING = "⏳ "
+# 列表项状态前缀（显示在文件名前；排队与进行中改用沙漏图标）
 _PREFIX_OK = "✓ "
 _PREFIX_BAD = "✗ "
+_ROLE_OUTPUT = int(Qt.ItemDataRole.UserRole) + 10
+
+
+def extract_cli_paths(argv: list[str]) -> list[str]:
+    """从命令行参数提取外部传入的音频文件/文件夹路径（跳过 --model-dir 等选项）。"""
+    paths: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--model-dir":
+            i += 2
+            continue
+        if arg.startswith("--"):
+            i += 1
+            continue
+        if arg.strip():
+            paths.append(arg)
+        i += 1
+    return paths
+
+_HOURGLASS_CACHE: tuple[QIcon, tuple[QIcon, ...]] | None = None
+_NAV_ICON_CACHE: tuple[tuple[QIcon, QIcon], ...] | None = None
+_DETACHED_THREADS: list[QThread] = []
+
+
+def _paint_nav_pixmap(kind: str, color_hex: str) -> QPixmap:
+    """绘制 20x20 HiDPI 顶部导航矢量图标（麦克风 / 3 通道推子 / 8 齿齿轮）。"""
+    pm = QPixmap(40, 40)
+    pm.setDevicePixelRatio(2.0)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    col = QColor(color_hex)
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(col, 1.75, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+
+    if kind == "mic":
+        # 演播室麦克风：胶囊头 + U 型支架 + 底座
+        p.drawRoundedRect(QRectF(7.2, 2.2, 5.6, 8.6), 2.8, 2.8)
+        p.drawArc(QRectF(4.8, 5.0, 10.4, 8.4), 180 * 16, 180 * 16)
+        p.drawLine(QPointF(10.0, 13.4), QPointF(10.0, 17.2))
+        p.drawLine(QPointF(6.8, 17.2), QPointF(13.2, 17.2))
+    elif kind == "mix":
+        # 3 通道调音台推子：错位旋钮 + 上下轨道
+        for x, ky in ((4.5, 7.0), (10.0, 13.0), (15.5, 8.5)):
+            p.drawLine(QPointF(x, 3.0), QPointF(x, ky - 2.3))
+            p.drawLine(QPointF(x, ky + 2.3), QPointF(x, 17.0))
+            p.drawEllipse(QPointF(x, ky), 2.1, 2.1)
+    else:
+        # 8 齿齿轮（通用设置符号，跨语言无歧义）
+        p.drawEllipse(QPointF(10.0, 10.0), 5.3, 5.3)
+        p.setPen(QPen(col, 1.55, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawEllipse(QPointF(10.0, 10.0), 2.2, 2.2)
+        p.setPen(QPen(col, 2.3, Qt.SolidLine, Qt.RoundCap))
+        for k in range(8):
+            rad = math.radians(k * 45.0)
+            cx, cy = math.cos(rad), math.sin(rad)
+            p.drawLine(
+                QPointF(10.0 + 5.8 * cx, 10.0 + 5.8 * cy),
+                QPointF(10.0 + 7.7 * cx, 10.0 + 7.7 * cy),
+            )
+    p.end()
+    return pm
+
+
+def _build_nav_icons() -> tuple[tuple[QIcon, QIcon], ...]:
+    """惰性缓存 3 个导航图标的 (常态, 选中态) QIcon 对。"""
+    global _NAV_ICON_CACHE
+    if _NAV_ICON_CACHE is None:
+        pairs: list[tuple[QIcon, QIcon]] = []
+        for kind in ("mic", "mix", "settings"):
+            pm_norm = _paint_nav_pixmap(kind, TOKENS["ink_2"])
+            pm_active = _paint_nav_pixmap(kind, TOKENS["ink"])
+            pm_sel = _paint_nav_pixmap(kind, TOKENS["accent"])
+            normal = QIcon()
+            normal.addPixmap(pm_norm, QIcon.Mode.Normal)
+            normal.addPixmap(pm_active, QIcon.Mode.Active)
+            normal.addPixmap(pm_sel, QIcon.Mode.Selected)
+            selected = QIcon()
+            selected.addPixmap(pm_sel, QIcon.Mode.Normal)
+            selected.addPixmap(pm_sel, QIcon.Mode.Active)
+            selected.addPixmap(pm_sel, QIcon.Mode.Selected)
+            pairs.append((normal, selected))
+        _NAV_ICON_CACHE = tuple(pairs)
+    return _NAV_ICON_CACHE
+
+
+def _paint_hourglass(color_hex: str, angle: float, progress: float) -> QIcon:
+    """绘制 16x16 HiDPI 沙漏图标（同时写入 Normal 与 Disabled 模式，禁用列表不发灰）。"""
+    pm = QPixmap(32, 32)
+    pm.setDevicePixelRatio(2.0)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.translate(8.0, 8.0)
+    p.rotate(angle)
+    col = QColor(color_hex)
+
+    # 上下沙粒：progress 0→1 时上腔排空、下腔堆满；随后 0°→180° 翻转无缝衔接到 0°
+    p.setPen(Qt.NoPen)
+    p.setBrush(col)
+    h_top = 4.2 * (1.0 - progress)
+    if h_top > 0.35:
+        w_top = h_top * (3.3 / 5.5)
+        p.drawPolygon(QPolygonF([
+            QPointF(0.0, -0.4),
+            QPointF(-w_top, -0.4 - h_top),
+            QPointF(w_top, -0.4 - h_top),
+        ]))
+    h_bot = 4.2 * progress
+    if h_bot > 0.35:
+        w_bot = 2.8 * min(1.0, 0.35 + 0.65 * progress)
+        p.drawPolygon(QPolygonF([
+            QPointF(0.0, 5.0 - h_bot),
+            QPointF(-w_bot, 5.0),
+            QPointF(w_bot, 5.0),
+        ]))
+
+    # 沙漏外框与上下横梁
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(col, 1.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.drawLine(QPointF(-3.3, -5.5), QPointF(3.3, 5.5))
+    p.drawLine(QPointF(3.3, -5.5), QPointF(-3.3, 5.5))
+    p.setPen(QPen(col, 1.5, Qt.SolidLine, Qt.RoundCap))
+    p.drawLine(QPointF(-4.2, -5.6), QPointF(4.2, -5.6))
+    p.drawLine(QPointF(-4.2, 5.6), QPointF(4.2, 5.6))
+    p.end()
+
+    icon = QIcon()
+    icon.addPixmap(pm, QIcon.Mode.Normal)
+    icon.addPixmap(pm, QIcon.Mode.Disabled)
+    return icon
+
+
+def _hourglass_icons() -> tuple[QIcon, tuple[QIcon, ...]]:
+    """惰性缓存（1 帧静态排队图标, 18 帧翻转动画图标）。"""
+    global _HOURGLASS_CACHE
+    if _HOURGLASS_CACHE is None:
+        queued = _paint_hourglass(TOKENS["ink_2"], 0.0, 0.25)
+        frames: list[QIcon] = []
+        # 8 帧正立落沙（0.0 → 1.0）
+        for i in range(8):
+            frames.append(_paint_hourglass(TOKENS["accent"], 0.0, i / 7.0))
+        # 10 帧平滑翻转（0° → 180°，180° 与下一循环 0° 全满上腔完全衔接）
+        for i in range(1, 11):
+            t = i / 10.0
+            eased = t * t * (3.0 - 2.0 * t)
+            frames.append(_paint_hourglass(TOKENS["accent"], 180.0 * eased, 1.0))
+        _HOURGLASS_CACHE = (queued, tuple(frames))
+    return _HOURGLASS_CACHE
 
 # 单行标签留给错误文案的字符数：这一行的宽度要给同一行的按钮腾地方，超出即截断，
 # 完整原因在日志里（下载失败常见超长文案：urlopen error [WinError ...]）。
-# 取 16 使最坏情况（纯中文、每行都占满字宽）下 banner/engine 两行仍放得下。
+# 中文取 16（全角字宽），英文取 36（半角字宽）使 banner/engine 两行仍放得下。
 _ONE_LINE_ERR = 16
+_ONE_LINE_ERR_EN = 36
 
 
-def _short_error(error: str) -> str:
+def _short_error(error: str, lang: str = LANG_ZH) -> str:
     """压成单行放得下的错误摘要；空值兜一句「未知原因」，太长就截断。"""
-    text = (error or "未知原因").strip()
-    return text if len(text) <= _ONE_LINE_ERR else text[:_ONE_LINE_ERR] + "…"
+    limit = _ONE_LINE_ERR_EN if lang == LANG_EN else _ONE_LINE_ERR
+    text = (error or tr("err.unknown", lang)).strip()
+    return text if len(text) <= limit else text[:limit] + "…"
 
 
 def _settings_flag(value: object, default: bool = False) -> bool:
@@ -160,12 +377,6 @@ def _settings_float(value: object, default: float, lo: float, hi: float) -> floa
     return max(lo, min(hi, number))
 
 
-_QUALITY_NOTE = (
-    "本应用的人声模型已经是 ep317；karaoke 是主唱/和声模型，不是更纯的人声档。"
-    "要更干净选「高」，CPU 要速度选「快」。"
-)
-
-
 class ToggleSelectList(QListWidget):
     """点击式多选：点一次选中、再点取消，各文件互不影响（无需 Ctrl）。"""
 
@@ -184,13 +395,142 @@ class ToggleSelectList(QListWidget):
         return
 
 
+class _CustomModelDialog(QDialog):
+    """导入自定义分离模型对话框：支持从 YAML 自动识别架构并校验后拷贝入库。"""
+
+    def __init__(self, parent: QWidget, lang: str):
+        super().__init__(parent)
+        self._lang = lang
+        self.created_entry: dict | None = None
+        self.setWindowTitle(tr("custom.dialog_title", lang))
+        self.setMinimumWidth(480)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        lay.addWidget(QLabel(tr("custom.label_name", lang), self))
+        self.edit_name = QLineEdit(self)
+        self.edit_name.setPlaceholderText(tr("custom.placeholder_name", lang))
+        lay.addWidget(self.edit_name)
+
+        lay.addWidget(QLabel(tr("custom.label_weight", lang), self))
+        wt_row = QHBoxLayout()
+        self.edit_weight = QLineEdit(self)
+        btn_wt = QPushButton(tr("custom.btn_browse", lang), self)
+        btn_wt.clicked.connect(self._browse_weight)
+        wt_row.addWidget(self.edit_weight, 1)
+        wt_row.addWidget(btn_wt)
+        lay.addLayout(wt_row)
+
+        lay.addWidget(QLabel(tr("custom.label_yaml", lang), self))
+        yml_row = QHBoxLayout()
+        self.edit_yaml = QLineEdit(self)
+        btn_yml = QPushButton(tr("custom.btn_browse", lang), self)
+        btn_yml.clicked.connect(self._browse_yaml)
+        yml_row.addWidget(self.edit_yaml, 1)
+        yml_row.addWidget(btn_yml)
+        lay.addLayout(yml_row)
+
+        lay.addWidget(QLabel(tr("custom.label_arch", lang), self))
+        self.combo_arch = QComboBox(self)
+        self.combo_arch.addItems(list(SUPPORTED_CUSTOM_ARCHS))
+        lay.addWidget(self.combo_arch)
+        self.label_inferred = QLabel(self)
+        self.label_inferred.setObjectName("note")
+        self.label_inferred.setWordWrap(True)
+        self.label_inferred.hide()
+        lay.addWidget(self.label_inferred)
+
+        lay.addWidget(QLabel(tr("custom.label_note", lang), self))
+        self.edit_note = QLineEdit(self)
+        self.edit_note.setPlaceholderText(tr("custom.placeholder_note", lang))
+        lay.addWidget(self.edit_note)
+
+        self.label_err = QLabel(self)
+        self.label_err.setObjectName("note")
+        self.label_err.setProperty("warn", "true")
+        self.label_err.setWordWrap(True)
+        self.label_err.hide()
+        lay.addWidget(self.label_err)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_cancel = QPushButton(tr("custom.btn_cancel", lang), self)
+        btn_cancel.setObjectName("quiet")
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = QPushButton(tr("custom.btn_ok", lang), self)
+        btn_ok.setObjectName("primary")
+        btn_ok.clicked.connect(self._submit)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_ok)
+        lay.addLayout(btn_row)
+
+    def _browse_weight(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("custom.dialog_weight_title", self._lang),
+            "",
+            tr("custom.dialog_weight_filter", self._lang),
+        )
+        if not path:
+            return
+        self.edit_weight.setText(path)
+        if not self.edit_name.text().strip():
+            self.edit_name.setText(Path(path).stem)
+
+    def _browse_yaml(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("custom.dialog_yaml_title", self._lang),
+            "",
+            tr("custom.dialog_yaml_filter", self._lang),
+        )
+        if not path:
+            return
+        self.edit_yaml.setText(path)
+        arch = infer_model_type(Path(path))
+        if arch is not None:
+            idx = self.combo_arch.findText(arch)
+            if idx >= 0:
+                self.combo_arch.setCurrentIndex(idx)
+            self.label_inferred.setText(tr("custom.arch_inferred", self._lang, arch=arch))
+            self.label_inferred.show()
+        else:
+            self.label_inferred.hide()
+
+    def _submit(self) -> None:
+        self.label_err.hide()
+        try:
+            self.created_entry = import_custom_model(
+                self.edit_name.text(),
+                self.combo_arch.currentText(),
+                Path(self.edit_weight.text().strip()),
+                Path(self.edit_yaml.text().strip()),
+                note=self.edit_note.text(),
+            )
+        except Exception as e:
+            self.label_err.setText(str(e))
+            self.label_err.show()
+            return
+        self.accept()
+
+
 class MainWindow(QMainWindow):
+    activate_requested = Signal(list)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.settings = QSettings("uvr-lite", "uvr-lite")
+        saved_lang = normalize_lang(self.settings.value("language", None))
+        self._lang: str = saved_lang if saved_lang is not None else detect_system_lang()
+        self._gpu = detect_gpu_info()
+        self._taskbar = TaskbarProgress()
+        self._last_notify_out_dir = ""
         self._paths: list[Path] = []
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
+        self._tray_act_show = None
+        self._tray_act_quit = None
         self._busy = False
         self._worker = None
         self._thread = None
@@ -207,19 +547,64 @@ class MainWindow(QMainWindow):
         self._mix_out_dir = ""
         self._mix_ignored: list[Path] = []
         # 关窗时 wait 超时：先 ignore，等线程真正结束后再 close 一次
+        self._closing = False
         self._close_after_stop = False
         self._close_guard = False
         self._quit_after_close = False
         self._close_listened: set[int] = set()
         self._precheck_aborted = False
         self._sep_paths: list[Path] = []
-        # 版本号放标题：界面里没有别的出口（cli --version 用户看不到），标题截图即报障信息
-        self.setWindowTitle(f"uvr-lite 人声分离/合成 {__version__}")
+        self._rejected_paths: set[Path] = set()
+        self._dl_speed = SpeedTracker()
+        self._cuda_speed = SpeedTracker()
+        self._dl_cancelling = False
+        self._cuda_cancelling = False
+        self._dl_model: str | None = None
+        self._dl_failed_model: str | None = None
+        self._table_action_btns: dict[str, QPushButton] = {}
+        # GitHub 覆盖更新状态
+        self._upd_check_worker = None
+        self._upd_check_thread = None
+        self._upd_dl_worker = None
+        self._upd_dl_thread = None
+        self._upd_info: UpdateInfo | None = None
+        self._upd_ready_path: Path | None = None
+        self._upd_speed = SpeedTracker()
+        self._upd_manual = False
+        self._upd_cancelling = False
+        self._upd_status_state = "idle"
+        self._upd_last_err = ""
+        self._device_note_key = "engine.switched"
+        self._job_mode = ""
+        self._job_state: dict[str, object] = {}
+        self._t_job = 0.0
+        self._cancelling = False
+        self._active_item: QListWidgetItem | None = None
+        self._anim_frame = 0
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(1000)
+        self._tick_timer.timeout.connect(self._refresh_job_status)
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(60)
+        self._anim_timer.timeout.connect(self._tick_hourglass)
+        # 版本号放标题：界面里没有别的出口，标题截图即报障信息
+        self.setWindowTitle(self._tr("window.title", version=__version__))
         self.setWindowIcon(QIcon(str(_ICON)))
         self.setAcceptDrops(True)
-        self.resize(760, 680)
+        self.resize(958, 576)
         self._build_ui()
         self._restore_settings()
+        self.activate_requested.connect(self._on_activate_requested)
+        self.combo_device.currentIndexChanged.connect(self._on_device_changed)
+        self.combo_update_mode.currentIndexChanged.connect(self._on_update_mode_changed)
+        if (
+            os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+            and self._update_mode() != "off"
+        ):
+            QTimer.singleShot(1500, self._check_update_silent)
+
+    def _tr(self, key: str, **kwargs: object) -> str:
+        return tr(key, self._lang, **kwargs)
 
     # ---------- 界面 ----------
 
@@ -227,8 +612,52 @@ class MainWindow(QMainWindow):
         central = QWidget(self)
         central.setObjectName("root")
         root = QVBoxLayout(central)
-        root.setContentsMargins(16, 14, 16, 10)
-        root.setSpacing(8)
+        root.setContentsMargins(22, 12, 22, 18)
+        root.setSpacing(16)
+        header = QHBoxLayout()
+        logo = QLabel(central)
+        logo.setPixmap(self.windowIcon().pixmap(36, 36))
+        brand = QLabel("uvr-lite", central)
+        brand.setObjectName("brand")
+        header.addWidget(logo)
+        header.addWidget(brand)
+        header.addStretch()
+        self.mode_tabs = QTabBar(central)
+        self.mode_tabs.setObjectName("modeTabs")
+        self.mode_tabs.setDrawBase(False)
+        self.mode_tabs.setExpanding(False)
+        self.mode_tabs.setUsesScrollButtons(False)
+        self.mode_tabs.setIconSize(QSize(20, 20))
+        self.mode_tabs.setCursor(Qt.PointingHandCursor)
+        for i, key in enumerate(("mode.separate", "mode.combine", "mode.settings")):
+            self.mode_tabs.addTab("")
+            label = self._tr(key)
+            self.mode_tabs.setTabToolTip(i, label)
+            self.mode_tabs.setAccessibleTabName(i, label)
+        self._sync_nav_icons()
+        header.addWidget(self.mode_tabs)
+        root.addLayout(header)
+
+        # --- 全局更新提醒条（跨页面可见，可点击覆盖更新或稍后关闭）---
+        self.update_banner = QFrame(central)
+        self.update_banner.setObjectName("banner")
+        upd_banner_row = QHBoxLayout(self.update_banner)
+        upd_banner_row.setContentsMargins(10, 6, 10, 6)
+        self.label_update_banner = QLabel(self.update_banner)
+        self.label_update_banner.setWordWrap(True)
+        self.btn_update_banner_action = QPushButton(self.update_banner)
+        self.btn_update_banner_action.setObjectName("add")
+        self.btn_update_banner_action.clicked.connect(self._apply_or_download_update)
+        self.btn_update_banner_dismiss = QPushButton(
+            self._tr("update.btn_later"), self.update_banner
+        )
+        self.btn_update_banner_dismiss.setObjectName("quiet")
+        self.btn_update_banner_dismiss.clicked.connect(self.update_banner.hide)
+        upd_banner_row.addWidget(self.label_update_banner, 1)
+        upd_banner_row.addWidget(self.btn_update_banner_action)
+        upd_banner_row.addWidget(self.btn_update_banner_dismiss)
+        self.update_banner.hide()
+        root.addWidget(self.update_banner)
 
         # --- 模型状态提示条（缺失时显示，可一键下载）---
         self.banner = QFrame(central)
@@ -236,258 +665,730 @@ class MainWindow(QMainWindow):
         banner_row = QHBoxLayout(self.banner)
         banner_row.setContentsMargins(8, 6, 8, 6)
         self.label_banner = QLabel(self.banner)
-        self.btn_download = QPushButton("下载模型", self.banner)
+        self.btn_download = QPushButton(self._tr("banner.btn_download"), self.banner)
         self.dl_progress = QProgressBar(self.banner)
         self.dl_progress.setFixedWidth(180)
         self.dl_progress.setVisible(False)
         banner_row.addWidget(self.label_banner)
         banner_row.addWidget(self.dl_progress)
         banner_row.addWidget(self.btn_download)
-        banner_row.addStretch(1)
-        root.addWidget(self.banner)
-        self.btn_download.clicked.connect(self._start_download)
+        banner_row.setStretch(0, 1)
+        self.label_banner.setWordWrap(True)
+        self.label_banner.setMinimumHeight(38)
+        self.btn_download.clicked.connect(self._on_banner_download_clicked)
 
         # --- 功能页（分离 / 合成）：QStackedWidget 切换，不占额外高度 ---
         self.stack = QStackedWidget(central)
         self.sep_page = QWidget(self.stack)
         sep_lay = QVBoxLayout(self.sep_page)
         sep_lay.setContentsMargins(0, 0, 0, 0)
-        sep_lay.setSpacing(8)
+        sep_lay.setSpacing(14)
+        sep_lay.addWidget(self.banner)
+        workspace = QHBoxLayout()
+        workspace.setSpacing(16)
+        sep_lay.addLayout(workspace, 1)
+        self.settings_page = QWidget(self.stack)
         self.mix_page = QWidget(self.stack)
 
         # --- 文件列表 ---
-        self.file_box = QGroupBox("待处理音频（可拖拽文件到此处）", central)
+        self.file_box = QGroupBox(self._tr("sep.files_box"), central)
         self.file_box.setObjectName("files")
         fl = QVBoxLayout(self.file_box)
-        fl.setContentsMargins(12, 8, 12, 10)
+        fl.setContentsMargins(18, 18, 18, 17)
         fl.setSpacing(8)
         self.file_stack = QStackedWidget(self.file_box)
-        self.file_stack.setMinimumHeight(112)
-        self.drop_hint = QLabel("把音频拖到这里\n或用下面的按钮添加", self.file_stack)
-        self.drop_hint.setObjectName("dropHint")
-        self.drop_hint.setAlignment(Qt.AlignCenter)
+        self.file_stack.setMinimumHeight(170)
+        self.drop_hint = DropZone(self._tr("sep.drop_hint"), self.file_stack)
+        self.drop_hint.clicked.connect(self._add_files_dialog)
         self.list_files = ToggleSelectList(self.file_stack)
+        self.list_files.setIconSize(QSize(16, 16))
+        self.list_files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list_files.customContextMenuRequested.connect(
+            lambda pos: self._show_queue_context_menu(self.list_files, pos, is_mix=False)
+        )
+        self.list_files.itemDoubleClicked.connect(self._on_queue_item_double_clicked)
         self.file_stack.addWidget(self.drop_hint)
         self.file_stack.addWidget(self.list_files)
         fl.addWidget(self.file_stack, 1)
         btn_row = QHBoxLayout()
-        self.btn_add_files = QPushButton("选择文件…", self.file_box)
-        self.btn_add_folder = QPushButton("选择文件夹…", self.file_box)
-        self.btn_remove = QPushButton("移除所选", self.file_box)
-        self.btn_clear = QPushButton("清空", self.file_box)
+        self.btn_add_files = QPushButton(self._tr("sep.btn_add_files"), self.file_box)
+        self.btn_add_folder = QPushButton(self._tr("sep.btn_add_folder"), self.file_box)
+        self.btn_remove = QPushButton(self._tr("sep.btn_remove"), self.file_box)
+        self.btn_clear = QPushButton(self._tr("sep.btn_clear"), self.file_box)
         for b in (self.btn_add_files, self.btn_add_folder, self.btn_remove, self.btn_clear):
             btn_row.addWidget(b)
-        btn_row.addStretch(1)
+        btn_row.insertStretch(2, 1)
         fl.addLayout(btn_row)
         self.btn_add_files.clicked.connect(self._add_files_dialog)
         self.btn_add_folder.clicked.connect(self._add_folder_dialog)
         self.btn_remove.clicked.connect(self._remove_selected)
         self.btn_clear.clicked.connect(self._clear_list)
-        sep_lay.addWidget(self.file_box, 1)
+        workspace.addWidget(self.file_box, 3)
 
         # --- 模型与参数 ---
-        param_box = QGroupBox("参数", central)
-        form = QFormLayout(param_box)
-        form.setContentsMargins(12, 8, 12, 10)
-        form.setHorizontalSpacing(16)
-        form.setVerticalSpacing(6)
-        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.combo_model = QComboBox(param_box)
-        for name in MODEL_REGISTRY:
-            self.combo_model.addItem(MODEL_LABELS.get(name, name), name)
-        self.combo_device = QComboBox(param_box)
+        self.param_box = QGroupBox(self._tr("sep.param_box"), central)
+        form = QVBoxLayout(self.param_box)
+        form.setContentsMargins(18, 18, 18, 17)
+        form.setSpacing(10)
+        self.combo_model = QComboBox(self.param_box)
+        self.combo_model.setMinimumWidth(258)
+        for name in MODEL_ORDER:
+            self.combo_model.addItem(self._model_display_text(name), name)
+        self.combo_device = QComboBox(self.param_box)
         self.combo_device.addItems(DEVICE_CHOICES)
-        self.combo_device.currentIndexChanged.connect(self._on_device_changed)
-        self.combo_format = QComboBox(param_box)
+        self.combo_format = QComboBox(self.param_box)
         self.combo_format.addItems(FORMAT_CHOICES)
-        self.combo_pcm = QComboBox(param_box)
+        self.combo_format.currentTextChanged.connect(self._sync_pcm_enabled)
+        self.combo_pcm = QComboBox(self.param_box)
         self.combo_pcm.addItems(["24", "16"])
-        self.spin_bigshifts = QSpinBox(param_box)
+        self.spin_bigshifts = QSpinBox(self.param_box)
         self.spin_bigshifts.setRange(1, 8)
-        self.spin_batch = QSpinBox(param_box)
+        self.spin_batch = QSpinBox(self.param_box)
         self.spin_batch.setRange(0, 64)
-        self.spin_batch.setSpecialValueText("默认（模型配置）")
-        self.combo_quality = QComboBox(param_box)
-        for name in QUALITY_CHOICES:
-            self.combo_quality.addItem(str(QUALITY_PRESETS[name]["menu"]), name)
-        self._select_data(self.combo_quality, QUALITY_STANDARD)
-        self._sync_quality_tooltip()
-        self.combo_quality.currentIndexChanged.connect(self._sync_quality_tooltip)
-        self.check_tta = QCheckBox("测试时增强（3 倍耗时，质量更好）", param_box)
-        form.addRow("模型", self.combo_model)
-        form.addRow("设备", self.combo_device)
-        form.addRow("输出格式", self.combo_format)
-        form.addRow("FLAC 位深", self.combo_pcm)
-        form.addRow("BigShifts 次数", self.spin_bigshifts)
-        form.addRow("批大小（低显存设 1）", self.spin_batch)
-        form.addRow("质量", self.combo_quality)
-        form.addRow("", self.check_tta)
-        sep_lay.addWidget(param_box)
+        self.spin_batch.setSpecialValueText(self._tr("sep.batch_default"))
+        self.check_tta = QCheckBox(self._tr("sep.check_tta"), self.param_box)
+        self.lbl_model = QLabel(self._tr("sep.label_model"), self.param_box)
+        self.lbl_device = QLabel(self._tr("sep.label_device"), self.param_box)
+        self.lbl_format = QLabel(self._tr("sep.label_format"), self.param_box)
+        self.lbl_pcm = QLabel(self._tr("sep.label_pcm"), self.param_box)
+        self.lbl_bigshifts = QLabel(self._tr("sep.label_bigshifts"), self.param_box)
+        self.lbl_batch = QLabel(self._tr("sep.label_batch"), self.param_box)
+        form.addWidget(self.lbl_model)
+        form.addWidget(self.combo_model)
+        self.preset_note = QLabel(self.param_box)
+        self.preset_note.setObjectName("note")
+        self.preset_note.setWordWrap(True)
+        form.addWidget(self.preset_note)
+        self.preset_hw_note = QLabel(self.param_box)
+        self.preset_hw_note.setObjectName("note")
+        self.preset_hw_note.setWordWrap(True)
+        form.addWidget(self.preset_hw_note)
+        model_act_row = QHBoxLayout()
+        model_act_row.setSpacing(6)
+        self.btn_model_action = QPushButton(self.param_box)
+        self.btn_model_action.setObjectName("quiet")
+        self.btn_model_action.clicked.connect(self._on_model_action_clicked)
+        self.btn_hw_guide = QPushButton(self._tr("model.btn_hw_guide"), self.param_box)
+        self.btn_hw_guide.setObjectName("quiet")
+        self.btn_hw_guide.clicked.connect(self._open_hw_guide)
+        model_act_row.addWidget(self.btn_model_action)
+        model_act_row.addStretch()
+        model_act_row.addWidget(self.btn_hw_guide)
+        form.addLayout(model_act_row)
+        form.addStretch()
+        self._field_pair(form, self.lbl_format, self.combo_format, self.lbl_pcm, self.combo_pcm)
+        workspace.addWidget(self.param_box, 2)
 
-        # --- 推理引擎（CPU/CUDA torch）：单包只含 CPU，CUDA 可选下载 ---
-        engine_box = QGroupBox("推理引擎", central)
-        engine_row = QHBoxLayout(engine_box)
-        engine_row.setContentsMargins(12, 8, 12, 10)
-        self.label_engine = QLabel(engine_box)
-        self.cuda_progress = QProgressBar(engine_box)
+        # --- 推理引擎（CPU/CUDA torch）：单包只含 CPU，CUDA 可选下载/卸载 ---
+        self.engine_box = QGroupBox(self._tr("engine.box"), central)
+        engine_col = QVBoxLayout(self.engine_box)
+        engine_col.setContentsMargins(18, 18, 18, 17)
+        engine_col.setSpacing(8)
+        engine_row = QHBoxLayout()
+        self.label_engine = QLabel(self.engine_box)
+        self.cuda_progress = QProgressBar(self.engine_box)
         self.cuda_progress.setFixedWidth(180)
         self.cuda_progress.setVisible(False)
-        self.btn_cuda = QPushButton(engine_box)
+        self.btn_cuda = QPushButton(self.engine_box)
         engine_row.addWidget(self.label_engine)
         engine_row.addWidget(self.cuda_progress)
         engine_row.addWidget(self.btn_cuda)
-        engine_row.addStretch(1)
-        sep_lay.addWidget(engine_box)
-        self.btn_cuda.clicked.connect(self._start_cuda_download)
+        engine_row.setStretch(0, 1)
+        self.label_engine.setWordWrap(True)
+        self.btn_cuda.clicked.connect(self._on_cuda_button_clicked)
+        engine_col.addLayout(engine_row)
+        self.label_engine_hint = QLabel(self._tr("engine.hint"), self.engine_box)
+        self.label_engine_hint.setObjectName("note")
+        self.label_engine_hint.setWordWrap(True)
+        engine_col.addWidget(self.label_engine_hint)
         self._refresh_engine_status()
 
         # --- 输出目录 ---
-        out_box = QGroupBox("输出文件夹", central)
-        out_row = QHBoxLayout(out_box)
-        out_row.setContentsMargins(12, 8, 12, 10)
-        self.edit_out = QLineEdit(out_box)
-        self.edit_out.setPlaceholderText("未选择（默认：当前目录/output）")
-        self.btn_out = QPushButton("选择…", out_box)
+        self.out_box = QGroupBox(self._tr("out.box"), central)
+        out_row = QHBoxLayout(self.out_box)
+        out_row.setContentsMargins(18, 18, 18, 17)
+        self.edit_out = QLineEdit(self.out_box)
+        self.edit_out.setPlaceholderText(self._tr("out.placeholder"))
+        self.btn_out = QPushButton(self._tr("out.btn_choose"), self.out_box)
         out_row.addWidget(self.edit_out)
         out_row.addWidget(self.btn_out)
-        sep_lay.addWidget(out_box)
+        sep_lay.addWidget(self.out_box)
         self.btn_out.clicked.connect(self._choose_out_dir)
 
         # --- 合成页（人声＋伴奏回混，纯 DSP 不加载模型）---
         mix_lay = QVBoxLayout(self.mix_page)
         mix_lay.setContentsMargins(0, 0, 0, 0)
-        mix_lay.setSpacing(8)
+        mix_lay.setSpacing(14)
         self._build_mix_page(mix_lay)
         self.stack.addWidget(self.sep_page)
         self.stack.addWidget(self.mix_page)
+        self.stack.addWidget(self.settings_page)
         root.addWidget(self.stack, 1)
 
         # --- 操作区 ---
-        action_row = QHBoxLayout()
-        self.label_mode = QLabel("功能", central)
-        self.combo_mode = QComboBox(central)
-        self.combo_mode.addItems(MODE_CHOICES)
-        self.combo_mode.setToolTip("分离：把歌曲拆成人声/伴奏；合成：把两者合回整曲")
-        self.btn_start = QPushButton("开始分离", central)
+        self.footer = QWidget(central)
+        action_row = QHBoxLayout(self.footer)
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(10)
+        self.btn_start = QPushButton(self._tr("action.btn_start_sep"), central)
         self.btn_start.setObjectName("primary")
-        self.btn_cancel = QPushButton("取消", central)
+        self.btn_cancel = QPushButton(self._tr("action.btn_cancel"), central)
         self.btn_cancel.setObjectName("quiet")
         self.btn_cancel.setEnabled(False)
-        action_row.addWidget(self.label_mode)
-        action_row.addWidget(self.combo_mode)
-        action_row.addWidget(self.btn_start)
-        action_row.addWidget(self.btn_cancel)
-        action_row.addStretch(1)
-        self.check_minimize_tray = QCheckBox("最小化到系统托盘", central)
-        action_row.addWidget(self.check_minimize_tray)
-        root.addLayout(action_row)
+        self.check_minimize_tray = QCheckBox(self._tr("action.check_tray"), central)
         self.btn_start.clicked.connect(self._start_clicked)
         self.btn_cancel.clicked.connect(self._cancel_clicked)
 
-        self.progress = QProgressBarWrap(central)
+        self.progress = QProgressBar(central)
         self.progress.setEnabled(False)
-        root.addWidget(self.progress)
+        self.progress.hide()
 
-        self.label_status = QLabel("就绪。添加音频文件后即可开始。", central)
+        self.label_status = QLabel(self._tr("status.ready_sep"), central)
         self.label_status.setObjectName("status")
+        self.label_status.setWordWrap(True)
+        self.combo_lang = QComboBox(central)
+        for code, label in LANG_CHOICES:
+            self.combo_lang.addItem(label, code)
+        self.combo_lang.setToolTip(self._tr("status.lang_tooltip"))
+        self._select_data(self.combo_lang, self._lang)
+        self.combo_lang.currentIndexChanged.connect(self._on_lang_changed)
         # 「查看日志」：模型下载/CUDA 安装失败只有一行标签写得下，完整原因在日志里，
-        # 这里给个固定入口（放在底部状态行，任何失败场景都够得着）
-        self.btn_open_log = QPushButton("查看日志", central)
-        self.btn_open_log.setObjectName("quiet")
-        # 绝对路径不进单行标签（会把「推理引擎」那行撑坏），只放 tooltip：
-        # 悬停即可知道日志文件在哪，看不见的屏幕阅读器也有无障碍描述
-        tip = "打开日志所在的文件夹，把里面的 uvr-lite.log 发给支持的人就能定位问题。"
-        if log_file := _log_file_text():
-            tip += f"\n日志文件：{log_file}"
-        self.btn_open_log.setToolTip(tip)
-        self.btn_open_log.setAccessibleDescription(tip)
+        # 设置页提供固定日志入口。
+        self.btn_open_log = QPushButton(self._tr("status.btn_open_log"), central)
+        self._refresh_log_button_tooltip()
         self.btn_open_log.clicked.connect(self._open_log_dir)
 
-        status_row = QHBoxLayout()
-        status_row.addWidget(self.label_status, 1)  # 状态文案优先占宽度，按钮靠右不挤
-        status_row.addWidget(self.btn_open_log)
-        root.addLayout(status_row)
-
+        action_row.addWidget(self.label_status, 1)
+        action_row.addWidget(self.progress, 1)
+        action_row.addWidget(self.btn_cancel)
+        action_row.addWidget(self.btn_start)
+        self.btn_cancel.hide()
+        root.addWidget(self.footer)
+        self._build_settings()
+        for button in (self.btn_clear, self.btn_remove, self.mix_btn_clear, self.mix_btn_remove):
+            button.setObjectName("quiet")
+        for button in (self.btn_add_files, self.mix_btn_add_files):
+            button.setObjectName("add")
+        for button in self.findChildren(QPushButton):
+            button.setCursor(Qt.PointingHandCursor)
         self.setCentralWidget(central)
 
         # 控件全部就绪后再挂联动（信号回调里会引用 btn_start/label_status 等）
-        self.combo_mode.currentIndexChanged.connect(self._on_mode_changed)
+        self.mode_tabs.currentChanged.connect(self._on_mode_changed)
         self.combo_model.currentIndexChanged.connect(self._refresh_model_banner)
-        self._refresh_model_banner()
+        self._refresh_models_ui()
+        self._setup_shortcuts()
         self._setup_tray()
+
+    def _refresh_log_button_tooltip(self) -> None:
+        # 绝对路径不进单行标签（会把「推理引擎」那行撑坏），只放 tooltip：
+        # 悬停即可知道日志文件在哪，看不见的屏幕阅读器也有无障碍描述
+        tip = self._tr("status.log_tooltip")
+        if log_file := _log_file_text():
+            tip += self._tr("status.log_file_line", path=log_file)
+        self.btn_open_log.setToolTip(tip)
+        self.btn_open_log.setAccessibleDescription(tip)
+
+    def _on_lang_changed(self) -> None:
+        code = self.combo_lang.currentData()
+        if not code or code == self._lang:
+            return
+        self._lang = str(code)
+        self.settings.setValue("language", self._lang)
+        app = QApplication.instance()
+        if app is not None:
+            apply_font(app, self._lang)
+        self._retranslate_ui()
+
+    def _retranslate_ui(self) -> None:
+        """热切换界面语言：刷新全部静态与动态控件，保留当前表单选中值。"""
+        self.setWindowTitle(self._tr("window.title", version=__version__))
+
+        # 分离页
+        self.file_box.setTitle(self._tr("sep.files_box"))
+        self.drop_hint.setText(self._tr("sep.drop_hint"))
+        self.btn_add_files.setText(self._tr("sep.btn_add_files"))
+        self.btn_add_folder.setText(self._tr("sep.btn_add_folder"))
+        self.btn_remove.setText(self._tr("sep.btn_remove"))
+        self.btn_clear.setText(self._tr("sep.btn_clear"))
+
+        self.param_box.setTitle(self._tr("sep.param_box"))
+        self.lbl_model.setText(self._tr("sep.label_model"))
+        self.lbl_device.setText(self._tr("sep.label_device"))
+        self.lbl_format.setText(self._tr("sep.label_format"))
+        self.lbl_pcm.setText(self._tr("sep.label_pcm"))
+        self.lbl_bigshifts.setText(self._tr("sep.label_bigshifts"))
+        self.lbl_batch.setText(self._tr("sep.label_batch"))
+        self.spin_batch.setSpecialValueText(self._tr("sep.batch_default"))
+        self.check_tta.setText(self._tr("sep.check_tta"))
+        self.btn_hw_guide.setText(self._tr("model.btn_hw_guide"))
+
+        self.models_box.setTitle(self._tr("models.box"))
+        self.btn_import_model.setText(self._tr("custom.btn_import"))
+        self.engine_box.setTitle(self._tr("engine.box"))
+        self.label_engine_hint.setText(self._tr("engine.hint"))
+        self.btn_about_license.setText(self._tr("about.btn_license"))
+        self.update_policy_label.setText(self._tr("update.policy_label"))
+        for i in range(self.combo_update_mode.count()):
+            code = str(self.combo_update_mode.itemData(i) or "notify")
+            self.combo_update_mode.setItemText(i, self._tr(f"update.mode_{code}"))
+        self.btn_update_banner_dismiss.setText(self._tr("update.btn_later"))
+        self._refresh_update_ui()
+        self.out_box.setTitle(self._tr("out.box"))
+        self.edit_out.setPlaceholderText(self._tr("out.placeholder"))
+        self.btn_out.setText(self._tr("out.btn_choose"))
+
+        # 合成页
+        self.mix_file_box.setTitle(self._tr("mix.files_box"))
+        self.mix_drop_hint.setText(self._tr("mix.drop_hint"))
+        self.mix_btn_add_files.setText(self._tr("mix.btn_add_files"))
+        self.mix_btn_add_folder.setText(self._tr("sep.btn_add_folder"))
+        self.mix_btn_remove.setText(self._tr("sep.btn_remove"))
+        self.mix_btn_clear.setText(self._tr("sep.btn_clear"))
+        self.mix_param_box.setTitle(self._tr("mix.param_box"))
+        self.mix_lbl_vocal_gain.setText(self._tr("mix.label_vocal_gain"))
+        self.mix_lbl_inst_gain.setText(self._tr("mix.label_inst_gain"))
+        labels = (self.mix_lbl_vocal_gain, self.mix_lbl_inst_gain)
+        for slider, label in zip(self.gain_sliders, labels, strict=True):
+            slider.setAccessibleName(label.text())
+        self.mix_lbl_format.setText(self._tr("sep.label_format"))
+        self.mix_lbl_pcm.setText(self._tr("sep.label_pcm"))
+        self.check_normalize.setText(self._tr("mix.check_normalize"))
+        self.mix_out_box.setTitle(self._tr("out.box"))
+        self.mix_edit_out.setPlaceholderText(self._tr("out.placeholder"))
+        self.mix_btn_out.setText(self._tr("out.btn_choose"))
+        if not self._busy and self._mix_files:
+            self._mix_rebuild_list()
+
+        # 操作区与状态栏
+        combine = self.mode_tabs.currentIndex() == MODE_COMBINE
+        for i, key in enumerate(("mode.separate", "mode.combine", "mode.settings")):
+            label = self._tr(key)
+            self.mode_tabs.setTabToolTip(i, label)
+            self.mode_tabs.setAccessibleTabName(i, label)
+        self.preferences_box.setTitle(self._tr("settings.general"))
+        self.advanced_box.setTitle(self._tr("settings.advanced"))
+        self.language_label.setText(self._tr("settings.language"))
+        self.device_note.setText(self._tr(self._device_note_key))
+        self.advanced_note.setText(self._tr("settings.note"))
+        self.btn_start.setText(
+            self._tr("action.btn_start_mix" if combine else "action.btn_start_sep")
+        )
+        self.btn_cancel.setText(self._tr("action.btn_cancel"))
+        self.check_minimize_tray.setText(self._tr("action.check_tray"))
+        self.combo_lang.setToolTip(self._tr("status.lang_tooltip"))
+        self.btn_open_log.setText(self._tr("status.btn_open_log"))
+        self._refresh_log_button_tooltip()
+
+        if not self._busy:
+            ready_texts = {
+                tr("status.ready_sep", LANG_ZH), tr("status.ready_sep", LANG_EN),
+                tr("status.ready_mix", LANG_ZH), tr("status.ready_mix", LANG_EN),
+                tr("status.ready", LANG_ZH), tr("status.ready", LANG_EN),
+            }
+            if self.label_status.text() in ready_texts:
+                self.label_status.setText(
+                    self._tr("status.ready_mix" if combine else "status.ready_sep")
+                )
+
+        # 分离页预检拒绝项同步刷新语言
+        for p in self._rejected_paths:
+            self._set_item_state(p, _PREFIX_BAD, self._tr("item.unsupported"))
+
+        # 模型列表、提示条与硬件推荐表 & 推理引擎区（下载中保留进度但刷新取消按钮与 worker 语言）
+        dl_running = self._is_thread_running(getattr(self, "_dl_thread", None))
+        cuda_running = self._is_thread_running(getattr(self, "_cuda_thread", None))
+        upd_dl_running = self._is_thread_running(getattr(self, "_upd_dl_thread", None))
+        self._refresh_models_ui(update_banner=not dl_running)
+        if dl_running:
+            if getattr(self, "_dl_worker", None) is not None:
+                self._dl_worker.lang = self._lang
+            self.btn_download.setText(self._tr("banner.btn_cancel"))
+            if self._dl_cancelling:
+                self.label_banner.setText(self._tr("banner.cancelling"))
+        else:
+            self.btn_download.setText(self._tr("banner.btn_download"))
+        if cuda_running:
+            if getattr(self, "_cuda_worker", None) is not None:
+                self._cuda_worker.lang = self._lang
+            self.btn_cuda.setText(self._tr("banner.btn_cancel"))
+            if self._cuda_cancelling:
+                self.label_engine.setText(self._tr("banner.cancelling"))
+        else:
+            self._refresh_engine_status()
+        if upd_dl_running and getattr(self, "_upd_dl_worker", None) is not None:
+            self._upd_dl_worker.lang = self._lang
+        self._sync_action_state()
+
+        # 托盘菜单
+        if self._tray is not None:
+            self._tray.setToolTip(self._tr("tray.tooltip"))
+        if self._tray_act_show is not None:
+            self._tray_act_show.setText(self._tr("tray.show"))
+        if self._tray_act_quit is not None:
+            self._tray_act_quit.setText(self._tr("tray.quit"))
+
+    @staticmethod
+    def _field_pair(layout, first, control, second, other):
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        for label, widget in ((first, control), (second, other)):
+            column = QVBoxLayout()
+            column.setSpacing(7)
+            column.addWidget(label)
+            column.addWidget(widget)
+            row.addLayout(column, 1)
+        layout.addLayout(row)
+
+    def _build_settings(self):
+        outer = QVBoxLayout(self.settings_page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.settings_scroll = QScrollArea(self.settings_page)
+        self.settings_scroll.setObjectName("settingsScroll")
+        self.settings_scroll.setWidgetResizable(True)
+        self.settings_scroll.setFrameShape(QFrame.NoFrame)
+        content = QWidget(self.settings_scroll)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 6, 0)
+        layout.setSpacing(14)
+        row = QHBoxLayout()
+        row.setSpacing(16)
+        layout.addLayout(row)
+        self.preferences_box = QGroupBox(self._tr("settings.general"))
+        self.advanced_box = QGroupBox(self._tr("settings.advanced"))
+        row.addWidget(self.preferences_box, 1)
+        row.addWidget(self.advanced_box, 1)
+        general = QVBoxLayout(self.preferences_box)
+        advanced = QVBoxLayout(self.advanced_box)
+        for panel in (general, advanced):
+            panel.setContentsMargins(18, 18, 18, 18)
+            panel.setSpacing(14)
+        self.language_label = QLabel(self._tr("settings.language"))
+        general.addWidget(self.language_label)
+        general.addWidget(self.combo_lang)
+        general.addWidget(self.check_minimize_tray)
+        self.update_policy_label = QLabel(self._tr("update.policy_label"))
+        general.addWidget(self.update_policy_label)
+        self.combo_update_mode = QComboBox(self.preferences_box)
+        for mode_code in UPDATE_MODES:
+            self.combo_update_mode.addItem(self._tr(f"update.mode_{mode_code}"), mode_code)
+        general.addWidget(self.combo_update_mode)
+        upd_btn_row = QHBoxLayout()
+        upd_btn_row.setSpacing(8)
+        self.btn_check_update = QPushButton(self._tr("update.btn_check"), self.preferences_box)
+        self.btn_check_update.clicked.connect(self._check_update_manual)
+        self.btn_update_action = QPushButton(self.preferences_box)
+        self.btn_update_action.setObjectName("add")
+        self.btn_update_action.clicked.connect(self._apply_or_download_update)
+        self.btn_update_action.hide()
+        self.btn_update_cancel = QPushButton(self._tr("update.btn_cancel"), self.preferences_box)
+        self.btn_update_cancel.setObjectName("quiet")
+        self.btn_update_cancel.clicked.connect(self._cancel_update_download)
+        self.btn_update_cancel.hide()
+        upd_btn_row.addWidget(self.btn_check_update)
+        upd_btn_row.addWidget(self.btn_update_action)
+        upd_btn_row.addWidget(self.btn_update_cancel)
+        upd_btn_row.addStretch()
+        general.addLayout(upd_btn_row)
+        self.label_update_status = QLabel(self.preferences_box)
+        self.label_update_status.setObjectName("note")
+        self.label_update_status.setWordWrap(True)
+        general.addWidget(self.label_update_status)
+        general.addStretch()
+        general.addWidget(self.btn_open_log, 0, Qt.AlignLeft)
+        self._refresh_update_ui()
+        advanced.addWidget(self.lbl_device)
+        advanced.addWidget(self.combo_device)
+        self.device_note = QLabel(self._tr("engine.switched"))
+        self.device_note.setObjectName("note")
+        self.device_note.setWordWrap(True)
+        self.device_note.hide()
+        advanced.addWidget(self.device_note)
+        self._field_pair(advanced, self.lbl_bigshifts, self.spin_bigshifts,
+                         self.lbl_batch, self.spin_batch)
+        advanced.addWidget(self.check_tta)
+        self.advanced_note = QLabel(self._tr("settings.note"))
+        self.advanced_note.setObjectName("note")
+        self.advanced_note.setWordWrap(True)
+        advanced.addWidget(self.advanced_note)
+        advanced.addStretch()
+
+        # --- 模型管理与硬件性能推荐矩阵 ---
+        self.models_box = QGroupBox(self._tr("models.box"), content)
+        models_lay = QVBoxLayout(self.models_box)
+        models_lay.setContentsMargins(18, 18, 18, 16)
+        models_lay.setSpacing(10)
+        models_top = QHBoxLayout()
+        self.label_hw_env = QLabel(self.models_box)
+        self.label_hw_env.setObjectName("note")
+        self.label_hw_env.setWordWrap(True)
+        self.btn_import_model = QPushButton(self._tr("custom.btn_import"), self.models_box)
+        self.btn_import_model.setObjectName("add")
+        self.btn_import_model.clicked.connect(self._import_custom_model_clicked)
+        models_top.addWidget(self.label_hw_env, 1)
+        models_top.addWidget(self.btn_import_model)
+        models_lay.addLayout(models_top)
+        self.label_models_dl = QLabel(self.models_box)
+        self.label_models_dl.setObjectName("note")
+        self.label_models_dl.setWordWrap(True)
+        self.label_models_dl.hide()
+        models_lay.addWidget(self.label_models_dl)
+        self.table_models = QTableWidget(len(MODEL_ORDER), 5, self.models_box)
+        self.table_models.setObjectName("modelsTable")
+        self.table_models.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table_models.setSelectionMode(QAbstractItemView.NoSelection)
+        self.table_models.setFocusPolicy(Qt.NoFocus)
+        self.table_models.verticalHeader().setVisible(False)
+        self.table_models.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.table_models.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        hdr = self.table_models.horizontalHeader()
+        hdr.setHighlightSections(False)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(4, QHeaderView.Fixed)
+        self.table_models.setColumnWidth(4, 96)
+        models_lay.addWidget(self.table_models)
+        layout.addWidget(self.models_box)
+        layout.addWidget(self.engine_box)
+
+        # --- 关于页脚（极简版权与开源许可入口）---
+        about_row = QHBoxLayout()
+        about_row.setContentsMargins(4, 2, 4, 2)
+        about_row.setSpacing(8)
+        self.label_about = QLabel(f"uvr-lite v{__version__} · MIT", content)
+        self.label_about.setObjectName("note")
+        self.btn_about_github = QPushButton("GitHub", content)
+        self.btn_about_github.setObjectName("quiet")
+        self.btn_about_github.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(f"https://github.com/{GITHUB_REPO}"))
+        )
+        self.btn_about_license = QPushButton(self._tr("about.btn_license"), content)
+        self.btn_about_license.setObjectName("quiet")
+        self.btn_about_license.clicked.connect(self._show_license_dialog)
+        about_row.addWidget(self.label_about)
+        about_row.addStretch()
+        about_row.addWidget(self.btn_about_github)
+        about_row.addWidget(self.btn_about_license)
+        layout.addLayout(about_row)
+
+        layout.addStretch()
+        self.settings_scroll.setWidget(content)
+        outer.addWidget(self.settings_scroll)
+
+    def _show_license_dialog(self) -> None:
+        """打开轻量只读开源许可弹窗。"""
+        text = self._tr("about.license_missing")
+        for candidate in (
+            Path(__file__).resolve().parents[2] / "LICENSE",
+            repo_root() / "LICENSE",
+        ):
+            if candidate.is_file():
+                try:
+                    text = candidate.read_text(encoding="utf-8")
+                    break
+                except OSError:
+                    pass
+        dlg = QDialog(self)
+        dlg.setWindowTitle(self._tr("about.license_title"))
+        dlg.resize(560, 420)
+        lay = QVBoxLayout(dlg)
+        view = QPlainTextEdit(dlg)
+        view.setReadOnly(True)
+        view.setPlainText(text)
+        lay.addWidget(view, 1)
+        btn_ok = QPushButton(self._tr("msg.btn_ok"), dlg)
+        btn_ok.setObjectName("primary")
+        btn_ok.clicked.connect(dlg.accept)
+        lay.addWidget(btn_ok, 0, Qt.AlignRight)
+        dlg.exec()
+
+    def _setup_shortcuts(self) -> None:
+        """常用快捷键：Ctrl+O 添加文件，Delete 移除队列选中项。"""
+        sc_open = QShortcut(QKeySequence.StandardKey.Open, self)
+        sc_open.activated.connect(self._on_shortcut_open)
+        sc_del_sep = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.list_files)
+        sc_del_sep.setContext(Qt.ShortcutContext.WidgetShortcut)
+        sc_del_sep.activated.connect(lambda: None if self._busy else self._remove_selected())
+        sc_del_mix = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.mix_list)
+        sc_del_mix.setContext(Qt.ShortcutContext.WidgetShortcut)
+        sc_del_mix.activated.connect(lambda: None if self._busy else self._mix_remove_selected())
+        self._shortcuts = (sc_open, sc_del_sep, sc_del_mix)
+
+    def _on_shortcut_open(self) -> None:
+        if self._busy:
+            return
+        idx = self.mode_tabs.currentIndex()
+        if idx == MODE_SEPARATE:
+            self._add_files_dialog()
+        elif idx == MODE_COMBINE:
+            self._mix_add_files_dialog()
+
+    def _on_queue_item_double_clicked(self, item: QListWidgetItem) -> None:
+        out = item.data(_ROLE_OUTPUT)
+        if out:
+            reveal_in_explorer(Path(str(out)))
+
+    def _show_queue_context_menu(self, list_widget: QListWidget, pos, *, is_mix: bool) -> None:
+        item = list_widget.itemAt(pos)
+        if item is None:
+            return
+        menu = QMenu(self)
+        out = item.data(_ROLE_OUTPUT)
+        if out:
+            out_path = Path(str(out))
+            act_rev = menu.addAction(self._tr("menu.reveal_output"))
+            act_rev.triggered.connect(lambda _=False, p=out_path: reveal_in_explorer(p))
+            act_open = menu.addAction(self._tr("menu.open_output"))
+            act_open.triggered.connect(
+                lambda _=False, p=str(out_path): QDesktopServices.openUrl(QUrl.fromLocalFile(p))
+            )
+        src = item.data(Qt.UserRole)
+        if src:
+            src_path = Path(str(src))
+            act_src = menu.addAction(self._tr("menu.reveal_source"))
+            act_src.triggered.connect(lambda _=False, p=src_path: reveal_in_explorer(p))
+        if not self._busy:
+            if not menu.isEmpty():
+                menu.addSeparator()
+            act_rm = menu.addAction(self._tr("sep.btn_remove"))
+
+            def _do_remove(_=False):
+                if not item.isSelected():
+                    item.setSelected(True)
+                if is_mix:
+                    self._mix_remove_selected()
+                else:
+                    self._remove_selected()
+
+            act_rm.triggered.connect(_do_remove)
+        if not menu.isEmpty():
+            menu.exec(list_widget.viewport().mapToGlobal(pos))
+
+    def intake_external_paths(self, raw_paths: list[str]) -> int:
+        """接纳命令行或单实例唤醒传入的音频路径/目录，切到分离页并入列。"""
+        if self._busy or not raw_paths:
+            return 0
+        found: list[Path] = []
+        for raw in raw_paths:
+            p = Path(raw)
+            if p.is_dir():
+                try:
+                    found.extend(scan_audio_files(p))
+                except OSError:
+                    continue
+            elif p.is_file() and is_audio(p):
+                found.append(p)
+        if not found:
+            return 0
+        if self.mode_tabs.currentIndex() != MODE_SEPARATE:
+            self.mode_tabs.setCurrentIndex(MODE_SEPARATE)
+        return self._add_paths(found)
+
+    def _on_activate_requested(self, raw_paths: list[str]) -> None:
+        self._restore_from_tray()
+        if raw_paths and not self._busy:
+            self.intake_external_paths(raw_paths)
 
     def _build_mix_page(self, lay: QVBoxLayout) -> None:
         """合成页：音轨列表（自动配对）+ 增益/格式参数 + 输出目录。"""
-        self.mix_file_box = QGroupBox(
-            "待合成音轨（人声＋伴奏，可拖拽或选择文件夹自动配对）", self.mix_page)
+        self.mix_file_box = QGroupBox(self._tr("mix.files_box"), self.mix_page)
         self.mix_file_box.setObjectName("files")
         fl = QVBoxLayout(self.mix_file_box)
-        fl.setContentsMargins(12, 8, 12, 10)
+        fl.setContentsMargins(18, 18, 18, 17)
         fl.setSpacing(8)
         self.mix_stack = QStackedWidget(self.mix_file_box)
-        self.mix_stack.setMinimumHeight(112)
-        self.mix_drop_hint = QLabel(
-            "把「人声」和「伴奏」文件或整个文件夹拖到这里\n"
-            "文件名以 -vocals / -instrumental 结尾时自动配对", self.mix_stack)
-        self.mix_drop_hint.setObjectName("dropHint")
-        self.mix_drop_hint.setAlignment(Qt.AlignCenter)
+        self.mix_stack.setMinimumHeight(170)
+        self.mix_drop_hint = DropZone(self._tr("mix.drop_hint"), self.mix_stack)
+        self.mix_drop_hint.clicked.connect(self._mix_add_files_dialog)
         self.mix_list = ToggleSelectList(self.mix_stack)
+        self.mix_list.setIconSize(QSize(16, 16))
+        self.mix_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.mix_list.customContextMenuRequested.connect(
+            lambda pos: self._show_queue_context_menu(self.mix_list, pos, is_mix=True)
+        )
+        self.mix_list.itemDoubleClicked.connect(self._on_queue_item_double_clicked)
         self.mix_stack.addWidget(self.mix_drop_hint)
         self.mix_stack.addWidget(self.mix_list)
         fl.addWidget(self.mix_stack, 1)
         btn_row = QHBoxLayout()
-        self.mix_btn_add_files = QPushButton("选择音轨…", self.mix_file_box)
-        self.mix_btn_add_folder = QPushButton("选择文件夹…", self.mix_file_box)
-        self.mix_btn_remove = QPushButton("移除所选", self.mix_file_box)
-        self.mix_btn_clear = QPushButton("清空", self.mix_file_box)
+        self.mix_btn_add_files = QPushButton(self._tr("mix.btn_add_files"), self.mix_file_box)
+        self.mix_btn_add_folder = QPushButton(self._tr("sep.btn_add_folder"), self.mix_file_box)
+        self.mix_btn_remove = QPushButton(self._tr("sep.btn_remove"), self.mix_file_box)
+        self.mix_btn_clear = QPushButton(self._tr("sep.btn_clear"), self.mix_file_box)
         for b in (self.mix_btn_add_files, self.mix_btn_add_folder,
                   self.mix_btn_remove, self.mix_btn_clear):
             btn_row.addWidget(b)
-        btn_row.addStretch(1)
+        btn_row.insertStretch(2, 1)
         fl.addLayout(btn_row)
         self.mix_btn_add_files.clicked.connect(self._mix_add_files_dialog)
         self.mix_btn_add_folder.clicked.connect(self._mix_add_folder_dialog)
         self.mix_btn_remove.clicked.connect(self._mix_remove_selected)
         self.mix_btn_clear.clicked.connect(self._mix_clear_list)
-        lay.addWidget(self.mix_file_box, 1)
+        workspace = QHBoxLayout()
+        workspace.setSpacing(16)
+        lay.addLayout(workspace, 1)
+        workspace.addWidget(self.mix_file_box, 3)
 
-        param_box = QGroupBox("合成参数", self.mix_page)
-        form = QFormLayout(param_box)
-        form.setContentsMargins(12, 8, 12, 10)
-        form.setHorizontalSpacing(16)
-        form.setVerticalSpacing(6)
-        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.spin_vocal_gain = QDoubleSpinBox(param_box)
+        self.mix_param_box = QGroupBox(self._tr("mix.param_box"), self.mix_page)
+        form = QVBoxLayout(self.mix_param_box)
+        form.setContentsMargins(18, 18, 18, 17)
+        form.setSpacing(10)
+        self.spin_vocal_gain = QDoubleSpinBox(self.mix_param_box)
         self.spin_vocal_gain.setRange(0.0, 4.0)
         self.spin_vocal_gain.setSingleStep(0.05)
         self.spin_vocal_gain.setDecimals(2)
         self.spin_vocal_gain.setValue(1.0)
-        self.spin_inst_gain = QDoubleSpinBox(param_box)
+        self.spin_inst_gain = QDoubleSpinBox(self.mix_param_box)
         self.spin_inst_gain.setRange(0.0, 4.0)
         self.spin_inst_gain.setSingleStep(0.05)
         self.spin_inst_gain.setDecimals(2)
         self.spin_inst_gain.setValue(1.0)
-        self.mix_combo_format = QComboBox(param_box)
+        self.mix_combo_format = QComboBox(self.mix_param_box)
         self.mix_combo_format.addItems(FORMAT_CHOICES)
-        self.mix_combo_pcm = QComboBox(param_box)
+        self.mix_combo_format.currentTextChanged.connect(self._sync_pcm_enabled)
+        self.mix_combo_pcm = QComboBox(self.mix_param_box)
         self.mix_combo_pcm.addItems(["24", "16"])
-        self.check_normalize = QCheckBox("峰值归一化（防止相加爆音）", param_box)
-        form.addRow("人声音量", self.spin_vocal_gain)
-        form.addRow("伴奏音量", self.spin_inst_gain)
-        form.addRow("输出格式", self.mix_combo_format)
-        form.addRow("FLAC 位深", self.mix_combo_pcm)
-        form.addRow("", self.check_normalize)
-        lay.addWidget(param_box)
+        self.check_normalize = QCheckBox(self._tr("mix.check_normalize"), self.mix_param_box)
+        self.mix_lbl_vocal_gain = QLabel(self._tr("mix.label_vocal_gain"), self.mix_param_box)
+        self.mix_lbl_inst_gain = QLabel(self._tr("mix.label_inst_gain"), self.mix_param_box)
+        self.mix_lbl_format = QLabel(self._tr("sep.label_format"), self.mix_param_box)
+        self.mix_lbl_pcm = QLabel(self._tr("sep.label_pcm"), self.mix_param_box)
+        self._field_pair(form, self.mix_lbl_vocal_gain, self.spin_vocal_gain,
+                         self.mix_lbl_inst_gain, self.spin_inst_gain)
+        self.gain_sliders = []
+        sliders = QHBoxLayout()
+        sliders.setSpacing(12)
+        for spin, label in ((self.spin_vocal_gain, self.mix_lbl_vocal_gain),
+                            (self.spin_inst_gain, self.mix_lbl_inst_gain)):
+            slider = QSlider(Qt.Horizontal, self.mix_param_box)
+            slider.setAccessibleName(label.text())
+            slider.setRange(0, 400)
+            slider.setValue(round(spin.value() * 100))
+            slider.setPageStep(5)
+            slider.setCursor(Qt.PointingHandCursor)
+            slider.valueChanged.connect(lambda value, target=spin: target.setValue(value / 100))
+            spin.valueChanged.connect(
+                lambda value, target=slider: target.setValue(round(value * 100)))
+            sliders.addWidget(slider, 1)
+            self.gain_sliders.append(slider)
+        form.addLayout(sliders)
+        form.addWidget(self.check_normalize)
+        form.addStretch()
+        self._field_pair(form, self.mix_lbl_format, self.mix_combo_format,
+                         self.mix_lbl_pcm, self.mix_combo_pcm)
+        workspace.addWidget(self.mix_param_box, 2)
 
-        out_box = QGroupBox("输出文件夹", self.mix_page)
-        out_row = QHBoxLayout(out_box)
-        out_row.setContentsMargins(12, 8, 12, 10)
-        self.mix_edit_out = QLineEdit(out_box)
-        self.mix_edit_out.setPlaceholderText("未选择（默认：当前目录/output）")
-        self.mix_btn_out = QPushButton("选择…", out_box)
+        self.mix_out_box = QGroupBox(self._tr("out.box"), self.mix_page)
+        out_row = QHBoxLayout(self.mix_out_box)
+        out_row.setContentsMargins(18, 18, 18, 17)
+        self.mix_edit_out = QLineEdit(self.mix_out_box)
+        self.mix_edit_out.setPlaceholderText(self._tr("out.placeholder"))
+        self.mix_btn_out = QPushButton(self._tr("out.btn_choose"), self.mix_out_box)
         out_row.addWidget(self.mix_edit_out)
         out_row.addWidget(self.mix_btn_out)
-        lay.addWidget(out_box)
+        lay.addWidget(self.mix_out_box)
         self.mix_btn_out.clicked.connect(self._mix_choose_out_dir)
 
     # ---------- 文件列表操作 ----------
@@ -498,11 +1399,14 @@ class MainWindow(QMainWindow):
         added = len(new) - len(self._paths)
         self._paths = new
         self._rebuild_list()
-        self.label_status.setText(f"已添加 {added} 个文件，共 {len(self._paths)} 个。")
+        self.label_status.setText(
+            self._tr("status.added_files", added=added, total=len(self._paths))
+        )
         return added
 
     def _rebuild_list(self) -> None:
         """按 self._paths 重建列表项（行与 _paths 一一对应，状态前缀保留基础名）。"""
+        self._rejected_paths.clear()
         self.list_files.clear()
         for p in self._paths:
             item = QListWidgetItem(p.name, self.list_files)
@@ -510,42 +1414,88 @@ class MainWindow(QMainWindow):
         self.file_stack.setCurrentWidget(
             self.list_files if self._paths else self.drop_hint)
 
-    def _set_item_state(self, path: Path, prefix: str, note: str = "") -> None:
-        """更新列表中某文件的显示：prefix 为 ⏳/✓/✗，note 追加说明。"""
+    def _find_sep_item(self, path: Path) -> QListWidgetItem | None:
         target = str(path)
         for i in range(self.list_files.count()):
             item = self.list_files.item(i)
             if item.data(Qt.UserRole) == target:
-                base = Path(target).name
-                item.setText(f"{prefix}{base}{note}")
-                return
+                return item
+        return None
+
+    def _set_item_state(
+        self, path: Path, prefix: str, note: str = "", icon: QIcon | None = None,
+    ) -> QListWidgetItem | None:
+        """更新列表中某文件的显示：icon 用于排队/动态沙漏，prefix 用于 ✓/✗。"""
+        item = self._find_sep_item(path)
+        if item is None:
+            return None
+        base = Path(str(path)).name
+        item.setText(f"{prefix}{base}{note}")
+        item.setIcon(icon if icon is not None else QIcon())
+        if icon is None and item is self._active_item:
+            self._active_item = None
+        return item
+
+    def _set_active_item(self, item: QListWidgetItem | None) -> None:
+        """切换当前正在推理/合成的列表项并重置沙漏翻转帧。"""
+        self._active_item = item
+        self._anim_frame = 0
+        if item is not None:
+            _, frames = _hourglass_icons()
+            item.setIcon(frames[0])
+
+    def _tick_hourglass(self) -> None:
+        if not self._busy or self._active_item is None:
+            return
+        _, frames = _hourglass_icons()
+        self._anim_frame = (self._anim_frame + 1) % len(frames)
+        self._active_item.setIcon(frames[self._anim_frame])
+
+    def _clear_pending_icons(self, job_mode: str) -> None:
+        """取消或收尾时清理尚未完成项的沙漏图标，避免停留在静态沙漏。"""
+        self._active_item = None
+        if job_mode == "mix":
+            for row in range(self.mix_list.count()):
+                item = self.mix_list.item(row)
+                if item is not None and not item.icon().isNull():
+                    self._set_mix_item_state(row, _PREFIX_OK)
+        else:
+            for i in range(self.list_files.count()):
+                item = self.list_files.item(i)
+                if item is not None and not item.icon().isNull():
+                    item.setIcon(QIcon())
 
     def _add_files_dialog(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
-            self, "选择音频文件", str(self.settings.value("last_dir", "")),
-            "音频文件 (*.mp3 *.flac *.wav *.ogg *.m4a);;所有文件 (*)",
+            self, self._tr("dialog.add_audio_title"), str(self.settings.value("last_dir", "")),
+            self._tr("dialog.audio_filter"),
         )
         if files:
-            self._add_paths([Path(f) for f in files])
+            added = self._add_paths([Path(f) for f in files])
+            if not added:
+                self.label_status.setText(
+                    self._tr("status.no_new_files", total=len(self._paths))
+                )
+            self.settings.setValue("last_dir", str(Path(files[0]).resolve().parent))
 
     def _add_folder_dialog(self) -> None:
         folder = QFileDialog.getExistingDirectory(
-            self, "选择输入文件夹（自动扫描其中音频）", str(self.settings.value("last_dir", "")))
+            self, self._tr("dialog.add_folder_title"), str(self.settings.value("last_dir", "")))
         if folder:
             try:
                 found = scan_audio_files(Path(folder))
             except OSError:
                 # 不可读目录：异常不能冒到 Qt 事件循环里被吞掉，用户会以为按钮没反应
                 self.label_status.setText(
-                    f"无法读取文件夹：{Path(folder).name}（权限不足？）。")
+                    self._tr("status.folder_unreadable", name=Path(folder).name))
                 return
             if not found:
-                self.label_status.setText("该文件夹里没有找到音频文件（mp3/flac/wav/ogg/m4a）。")
+                self.label_status.setText(self._tr("status.folder_no_audio"))
                 return
             added = self._add_paths(found)
             if not added:
                 self.label_status.setText(
-                    f"共 {len(self._paths)} 个文件（无新增，已在列表中）。")
+                    self._tr("status.no_new_files", total=len(self._paths)))
             self.settings.setValue("last_dir", str(Path(folder).resolve()))
 
     def _remove_selected(self) -> None:
@@ -560,7 +1510,7 @@ class MainWindow(QMainWindow):
 
     def _choose_out_dir(self) -> None:
         start = self.edit_out.text() or str(self.settings.value("last_dir", ""))
-        folder = QFileDialog.getExistingDirectory(self, "选择输出文件夹", start)
+        folder = QFileDialog.getExistingDirectory(self, self._tr("dialog.out_dir_title"), start)
         if folder:
             self.edit_out.setText(folder)
 
@@ -594,14 +1544,17 @@ class MainWindow(QMainWindow):
             self._mix_row_paths.append([pair.vocals, pair.instrumental])
         for p in self._mix_unmatched:
             split = split_stem(p)
-            missing = "伴奏" if split is not None and split[1] == "vocals" else "人声"
-            base = f"{p.name}（缺少{missing}）"
+            missing_key = (
+                "mix.missing_inst" if split is not None and split[1] == "vocals"
+                else "mix.missing_vocals"
+            )
+            base = self._tr("mix.item_unmatched", name=p.name, missing=self._tr(missing_key))
             item = QListWidgetItem(f"{_PREFIX_BAD}{base}", self.mix_list)
             item.setData(Qt.UserRole, str(p))
             item.setData(Qt.UserRole + 1, base)
             self._mix_row_paths.append([p])
         for p in self._mix_ignored:
-            base = f"{p.name}（非分离音轨）"
+            base = self._tr("mix.item_ignored", name=p.name)
             item = QListWidgetItem(f"{_PREFIX_BAD}{base}", self.mix_list)
             item.setData(Qt.UserRole, str(p))
             item.setData(Qt.UserRole + 1, base)
@@ -609,33 +1562,41 @@ class MainWindow(QMainWindow):
         self.mix_stack.setCurrentWidget(
             self.mix_list if self._mix_files else self.mix_drop_hint)
 
-    @staticmethod
-    def _mix_pair_label(pair: StemPair) -> str:
+    def _mix_pair_label(self, pair: StemPair) -> str:
         split = split_stem(pair.vocals)
         base = split[0] if split is not None else pair.vocals.stem
-        return f"{base}（人声 {pair.vocals.name} ＋ 伴奏 {pair.instrumental.name}）"
+        return self._tr(
+            "mix.pair_label",
+            base=base, vocals=pair.vocals.name, inst=pair.instrumental.name,
+        )
 
-    def _set_mix_item_state(self, row: int, prefix: str, note: str = "") -> None:
-        """切换合成列表某一行的状态前缀（保留无前缀原文，避免前缀叠加）。"""
+    def _set_mix_item_state(
+        self, row: int, prefix: str, note: str = "", icon: QIcon | None = None,
+    ) -> QListWidgetItem | None:
+        """切换合成列表某一行的状态前缀/图标（保留无前缀原文，避免前缀叠加）。"""
         if not (0 <= row < self.mix_list.count()):
-            return
+            return None
         item = self.mix_list.item(row)
         base = item.data(Qt.UserRole + 1) or item.text()
         item.setText(f"{prefix}{base}{note}")
+        item.setIcon(icon if icon is not None else QIcon())
+        if icon is None and item is self._active_item:
+            self._active_item = None
+        return item
 
     def _mix_report_added(self, added: int) -> None:
         if added:
             self.label_status.setText(
-                f"已添加 {added} 个音轨文件，已配对 {len(self._mix_pairs)} 组。")
+                self._tr("status.mix_added", added=added, pairs=len(self._mix_pairs)))
         else:
             self.label_status.setText(
-                f"无新增音轨（已在列表中），当前已配对 {len(self._mix_pairs)} 组。")
+                self._tr("status.mix_no_new", pairs=len(self._mix_pairs)))
 
     def _mix_add_files_dialog(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
-            self, "选择音轨文件（人声与伴奏）",
+            self, self._tr("dialog.mix_files_title"),
             str(self.settings.value("mix_last_dir", "")),
-            "音频文件 (*.mp3 *.flac *.wav *.ogg *.m4a);;所有文件 (*)",
+            self._tr("dialog.audio_filter"),
         )
         if files:
             added = self._mix_add_paths([Path(f) for f in files])
@@ -644,7 +1605,7 @@ class MainWindow(QMainWindow):
 
     def _mix_add_folder_dialog(self) -> None:
         folder = QFileDialog.getExistingDirectory(
-            self, "选择文件夹（自动配对 *-vocals / *-instrumental）",
+            self, self._tr("dialog.mix_folder_title"),
             str(self.settings.value("mix_last_dir", "")))
         if not folder:
             return
@@ -653,11 +1614,10 @@ class MainWindow(QMainWindow):
         except OSError:
             # 不可读目录不能把异常冒到 Qt 事件循环（与分离页同款处理）
             self.label_status.setText(
-                f"无法读取文件夹：{Path(folder).name}（权限不足？）。")
+                self._tr("status.folder_unreadable", name=Path(folder).name))
             return
         if not result.pairs and not result.unmatched and not result.ignored:
-            self.label_status.setText(
-                "该文件夹里没有找到分离音轨（*-vocals / *-instrumental）。")
+            self.label_status.setText(self._tr("status.mix_folder_empty"))
             return
         paths = (
             [p.vocals for p in result.pairs]
@@ -685,7 +1645,7 @@ class MainWindow(QMainWindow):
 
     def _mix_choose_out_dir(self) -> None:
         start = self.mix_edit_out.text() or str(self.settings.value("mix_last_dir", ""))
-        folder = QFileDialog.getExistingDirectory(self, "选择输出文件夹", start)
+        folder = QFileDialog.getExistingDirectory(self, self._tr("dialog.out_dir_title"), start)
         if folder:
             self.mix_edit_out.setText(folder)
 
@@ -720,38 +1680,51 @@ class MainWindow(QMainWindow):
         if self.stack.currentWidget() is self.mix_page:
             self._drop_to_mix(event)
             return
-        files, empty_dirs, failed_dirs, ignored, local_items = self._scan_dropped(event)
+        files, empty_dirs, failed_dirs, ignored, ncm_count, local_items = (
+            self._scan_dropped(event)
+        )
 
         parts: list[str] = []
+        sep = self._tr("list.sep")
         if files:
             # 列表为空时不调 _add_paths：否则会先写「已添加 0 个文件」噪音。
             # 非空时用返回值拼文案，全重复（added=0）要给「无新增」说明。
             added = self._add_paths(files)
             if added:
-                parts.append(f"已添加 {added} 个文件，共 {len(self._paths)} 个。")
+                parts.append(self._tr("status.added_files", added=added, total=len(self._paths)))
             else:
-                parts.append(f"共 {len(self._paths)} 个文件（无新增，已在列表中）。")
+                parts.append(self._tr("status.no_new_files", total=len(self._paths)))
         if empty_dirs:
-            names = "、".join(d.name for d in empty_dirs[:3])
-            more = f" 等（共 {len(empty_dirs)} 个）" if len(empty_dirs) > 3 else ""
-            parts.append(f"文件夹里没有找到音频（mp3/flac/wav/ogg/m4a）：{names}{more}。")
+            names = sep.join(d.name for d in empty_dirs[:3])
+            more = (
+                self._tr("status.drop_more", count=len(empty_dirs))
+                if len(empty_dirs) > 3 else ""
+            )
+            parts.append(self._tr("status.drop_empty_dirs", names=names, more=more))
         if failed_dirs:
-            names = "、".join(d.name for d in failed_dirs[:3])
-            more = f" 等（共 {len(failed_dirs)} 个）" if len(failed_dirs) > 3 else ""
-            parts.append(f"无法读取文件夹：{names}{more}（权限不足？）。")
+            names = sep.join(d.name for d in failed_dirs[:3])
+            more = (
+                self._tr("status.drop_more", count=len(failed_dirs))
+                if len(failed_dirs) > 3 else ""
+            )
+            parts.append(self._tr("status.drop_failed_dirs", names=names, more=more))
+        if ncm_count:
+            parts.append(self._tr("status.drop_ncm", count=ncm_count))
         if ignored:
-            parts.append(f"已忽略 {ignored} 个非音频文件。")
+            parts.append(self._tr("status.drop_ignored", count=ignored))
         if not parts and local_items:
-            parts.append("没有可添加的音频文件（支持 mp3/flac/wav/ogg/m4a）。")
+            parts.append(self._tr("status.drop_none"))
         if parts:
-            self.label_status.setText("".join(parts))
+            joiner = " " if self._lang == LANG_EN else ""
+            self.label_status.setText(joiner.join(p.strip() for p in parts if p.strip()))
 
     def _scan_dropped(self, event):
-        """拖放项分流（分离/合成共用）：返回 (文件, 空目录, 不可读目录, 忽略数, 本地项数)。"""
+        """拖放项分流（分离/合成共用）：返回 (文件, 空目录, 不可读目录, 忽略, ncm, 本地项数)。"""
         files: list[Path] = []
         empty_dirs: list[Path] = []
         failed_dirs: list[Path] = []
         ignored = 0
+        ncm_count = 0
         local_items = 0
         for u in event.mimeData().urls():
             if not u.isLocalFile() or not u.toLocalFile():
@@ -773,82 +1746,124 @@ class MainWindow(QMainWindow):
             elif p.is_file():
                 if is_audio(p):
                     files.append(p)
+                elif p.suffix.lower() == ".ncm":
+                    ncm_count += 1
                 else:
                     ignored += 1
-        return files, empty_dirs, failed_dirs, ignored, local_items
+        return files, empty_dirs, failed_dirs, ignored, ncm_count, local_items
 
     def _drop_to_mix(self, event) -> None:
         """合成页拖放：收集音频后交配对池，并给状态栏反馈。"""
-        files, empty_dirs, failed_dirs, ignored, local_items = self._scan_dropped(event)
+        files, empty_dirs, failed_dirs, ignored, ncm_count, local_items = (
+            self._scan_dropped(event)
+        )
         parts: list[str] = []
+        sep = self._tr("list.sep")
         if files:
             added = self._mix_add_paths(files)
             if added:
-                parts.append(f"已添加 {added} 个音轨文件。")
+                parts.append(self._tr("status.drop_mix_added", added=added))
             else:
-                parts.append("无新增音轨（已在列表中）。")
-            parts.append(f"已配对 {len(self._mix_pairs)} 组。")
+                parts.append(self._tr("status.drop_mix_no_new"))
+            parts.append(self._tr("status.drop_mix_pairs", pairs=len(self._mix_pairs)))
         if empty_dirs:
-            names = "、".join(d.name for d in empty_dirs[:3])
-            more = f" 等（共 {len(empty_dirs)} 个）" if len(empty_dirs) > 3 else ""
-            parts.append(f"文件夹里没有找到音频（mp3/flac/wav/ogg/m4a）：{names}{more}。")
+            names = sep.join(d.name for d in empty_dirs[:3])
+            more = (
+                self._tr("status.drop_more", count=len(empty_dirs))
+                if len(empty_dirs) > 3 else ""
+            )
+            parts.append(self._tr("status.drop_empty_dirs", names=names, more=more))
         if failed_dirs:
-            names = "、".join(d.name for d in failed_dirs[:3])
-            more = f" 等（共 {len(failed_dirs)} 个）" if len(failed_dirs) > 3 else ""
-            parts.append(f"无法读取文件夹：{names}{more}（权限不足？）。")
+            names = sep.join(d.name for d in failed_dirs[:3])
+            more = (
+                self._tr("status.drop_more", count=len(failed_dirs))
+                if len(failed_dirs) > 3 else ""
+            )
+            parts.append(self._tr("status.drop_failed_dirs", names=names, more=more))
+        if ncm_count:
+            parts.append(self._tr("status.drop_ncm", count=ncm_count))
         if ignored:
-            parts.append(f"已忽略 {ignored} 个非音频文件。")
+            parts.append(self._tr("status.drop_ignored", count=ignored))
         if not parts and local_items:
-            parts.append("没有可添加的音频文件（支持 mp3/flac/wav/ogg/m4a）。")
+            parts.append(self._tr("status.drop_none"))
         if parts:
-            self.label_status.setText("".join(parts))
+            joiner = " " if self._lang == LANG_EN else ""
+            self.label_status.setText(joiner.join(p.strip() for p in parts if p.strip()))
 
     def _set_drop_target(self, active: bool) -> None:
-        box = (self.mix_file_box
-               if self.stack.currentWidget() is self.mix_page else self.file_box)
+        is_mix = self.stack.currentWidget() is self.mix_page
+        box = self.mix_file_box if is_mix else self.file_box
+        drop_zone = self.mix_drop_hint if is_mix else self.drop_hint
         box.setProperty("dragging", "true" if active else "false")
         box.style().unpolish(box)
         box.style().polish(box)
+        drop_zone.set_dragging(active)
+
+    def _sync_action_state(self) -> None:
+        """集中同步底部栏与下载/开始/取消按钮的可用性，防止切换页面或并发下载错位。"""
+        idx = self.mode_tabs.currentIndex()
+        dl_running = self._is_thread_running(getattr(self, "_dl_thread", None))
+        cuda_running = self._is_thread_running(getattr(self, "_cuda_thread", None))
+        self.footer.setVisible(idx != MODE_SETTINGS or self._busy)
+        self.btn_start.setVisible(not self._busy)
+        self.btn_start.setEnabled(not self._busy and (idx == MODE_COMBINE or not dl_running))
+        self.btn_cancel.setVisible(self._busy)
+        self.btn_cancel.setEnabled(self._busy and not self._cancelling)
+        self.combo_model.setEnabled(not self._busy and not dl_running)
+        # 下载进行中即使 _busy 也允许点击取消下载
+        self.btn_download.setEnabled((dl_running or not self._busy) and not self._dl_cancelling)
+        self.btn_model_action.setEnabled(not self._busy and not dl_running)
+        self.btn_import_model.setEnabled(not self._busy and not dl_running)
+        for key, btn in self._table_action_btns.items():
+            if dl_running and self._dl_model == key:
+                btn.setEnabled(not self._dl_cancelling)
+            else:
+                btn.setEnabled(not self._busy and not dl_running)
+        self.btn_cuda.setEnabled(
+            (cuda_running or (not self._busy and self._cuda_button_allowed()))
+            and not self._cuda_cancelling
+        )
+        upd_checking = self._is_thread_running(getattr(self, "_upd_check_thread", None))
+        upd_downloading = self._is_thread_running(getattr(self, "_upd_dl_thread", None))
+        self.btn_check_update.setEnabled(not upd_checking and not upd_downloading)
+        self.btn_update_action.setEnabled(not upd_checking and not upd_downloading)
+        self.btn_update_banner_action.setEnabled(not upd_downloading)
+        self.btn_update_cancel.setEnabled(upd_downloading and not self._upd_cancelling)
+        self.setAcceptDrops(not self._busy and idx != MODE_SETTINGS)
+
+    def _sync_nav_icons(self) -> None:
+        """同步顶部 3 个导航图标的选中态琥珀高亮（Fusion QTabBar 不自动用 Selected 态）。"""
+        cur = self.mode_tabs.currentIndex()
+        for i, (normal, selected) in enumerate(_build_nav_icons()):
+            self.mode_tabs.setTabIcon(i, selected if i == cur else normal)
 
     def _on_mode_changed(self, index: int) -> None:
-        """功能页切换：内容、开始按钮文案与状态提示一起换。"""
+        """功能页切换：内容、图标高亮、开始按钮文案与状态提示一起换。"""
         combine = index == MODE_COMBINE
-        self.stack.setCurrentWidget(self.mix_page if combine else self.sep_page)
-        self.btn_start.setText("开始合成" if combine else "开始分离")
+        self.stack.setCurrentIndex(index)
+        self._sync_nav_icons()
+        self._sync_action_state()
+        if index == MODE_SETTINGS:
+            return
+        self._last_mode = index
+        self.btn_start.setText(
+            self._tr("action.btn_start_mix" if combine else "action.btn_start_sep")
+        )
         if not self._busy:
             self.label_status.setText(
-                "就绪。添加人声与伴奏（或选择文件夹自动配对）后点击开始合成。"
-                if combine else "就绪。添加音频文件后即可开始。")
+                self._tr("status.ready_mix" if combine else "status.ready_sep")
+            )
 
     # ---------- 参数记忆 ----------
 
-    def _restore_quality(self, s: QSettings) -> None:
-        """有 quality 用它；否则用旧的 num_overlap；都没有则标准档。"""
-        name = ""
-        if s.contains("quality"):
-            raw = s.value("quality", "")
-            name = str(raw).strip().lower() if raw is not None else ""
-            if name not in QUALITY_PRESETS:
-                name = ""
-        if not name:
-            if s.contains("num_overlap"):
-                overlap = _settings_int(s.value("num_overlap"), 0, 0, 8)
-                name = quality_from_overlap(overlap)
-            else:
-                name = QUALITY_STANDARD
-        self._select_data(self.combo_quality, name)
-        self._sync_quality_tooltip()
-
-    def _sync_quality_tooltip(self, *_args) -> None:
-        name = self.combo_quality.currentData()
-        preset = QUALITY_PRESETS.get(name) if name in QUALITY_PRESETS else None
-        hint = str(preset["hint"]) if preset else ""
-        tip = f"{hint}\n{_QUALITY_NOTE}" if hint else _QUALITY_NOTE
-        self.combo_quality.setToolTip(tip)
-
     def _restore_settings(self) -> None:
         s = self.settings
-        self._select_data(self.combo_model, s.value("model", "bs_roformer_ep317"))
+        saved_model = s.value("model", None)
+        if saved_model is None or not str(saved_model).strip():
+            model_key = "bs_revive2" if cuda_torch_installed() else DEFAULT_MODEL
+        else:
+            model_key = resolve_model_name(str(saved_model))
+        self._select_data(self.combo_model, model_key)
         self._select_data(self.combo_device, s.value("device", "auto"))
         self._select_data(self.combo_format, s.value("format", "auto"))
         self._select_data(self.combo_pcm, str(s.value("pcm", "24")))
@@ -858,17 +1873,21 @@ class MainWindow(QMainWindow):
         self.spin_batch.setValue(_settings_int(
             s.value("batch_size", 0), 0,
             self.spin_batch.minimum(), self.spin_batch.maximum()))
-        self._restore_quality(s)
         self.check_tta.setChecked(_settings_flag(s.value("tta", False)))
         self.check_minimize_tray.setChecked(
             _settings_flag(s.value("minimize_to_tray", False)))
+        upd_mode = str(s.value("update_mode", "notify") or "notify").strip().lower()
+        self._select_data(
+            self.combo_update_mode, upd_mode if upd_mode in UPDATE_MODES else "notify"
+        )
         out = s.value("out_dir", "")
         if out:
             self.edit_out.setText(str(out))
         # 合成页参数（含上次所在功能页）
         mode = _settings_int(
-            s.value("mode", MODE_SEPARATE), MODE_SEPARATE, 0, len(MODE_CHOICES) - 1)
-        self.combo_mode.setCurrentIndex(mode)
+            s.value("mode", MODE_SEPARATE), MODE_SEPARATE, 0, MODE_COMBINE)
+        self._last_mode = mode
+        self.mode_tabs.setCurrentIndex(mode)
         self._select_data(self.mix_combo_format, s.value("mix_format", "auto"))
         self._select_data(self.mix_combo_pcm, str(s.value("mix_pcm", "24")))
         self.spin_vocal_gain.setValue(_settings_float(
@@ -881,6 +1900,14 @@ class MainWindow(QMainWindow):
         mix_out = s.value("mix_out_dir", "")
         if mix_out:
             self.mix_edit_out.setText(str(mix_out))
+        self._sync_pcm_enabled()
+
+    def _sync_pcm_enabled(self) -> None:
+        """仅无损 PCM 格式（auto/flac/wav/aiff）支持位深选择，有损格式自动禁用。"""
+        if self._busy:
+            return
+        self.combo_pcm.setEnabled(self.combo_format.currentText() in PCM_FORMATS)
+        self.mix_combo_pcm.setEnabled(self.mix_combo_format.currentText() in PCM_FORMATS)
 
     def _save_settings(self) -> None:
         s = self.settings
@@ -890,17 +1917,18 @@ class MainWindow(QMainWindow):
         s.setValue("pcm", self.combo_pcm.currentText())
         s.setValue("bigshifts", self.spin_bigshifts.value())
         s.setValue("batch_size", self.spin_batch.value())
-        s.setValue("quality", self.combo_quality.currentData())
         s.setValue("tta", self.check_tta.isChecked())
         s.setValue("minimize_to_tray", self.check_minimize_tray.isChecked())
         s.setValue("out_dir", self.edit_out.text())
-        s.setValue("mode", self.combo_mode.currentIndex())
+        s.setValue("mode", self._last_mode)
         s.setValue("mix_format", self.mix_combo_format.currentText())
         s.setValue("mix_pcm", self.mix_combo_pcm.currentText())
         s.setValue("mix_vocal_gain", self.spin_vocal_gain.value())
         s.setValue("mix_inst_gain", self.spin_inst_gain.value())
         s.setValue("mix_normalize", self.check_normalize.isChecked())
         s.setValue("mix_out_dir", self.mix_edit_out.text())
+        s.setValue("language", self._lang)
+        s.setValue("update_mode", self._update_mode())
 
     @staticmethod
     def _select_data(combo: QComboBox, value) -> None:
@@ -925,28 +1953,348 @@ class MainWindow(QMainWindow):
         """
         base = repo_root()
         if (base / "torch_cpu").exists() or (base / "torch_cuda").exists():
+            device = self.combo_device.currentText()
+            if device == "cuda" and (base / "torch_cpu").is_dir() and not cuda_torch_installed():
+                # 尚未安装 CUDA 引擎时不写 use=cuda，避免把 torch_cpu 从 sys.path 摘掉并误报切换成功
+                self._device_note_key = "engine.cuda_missing_status"
+                self.device_note.setText(self._tr(self._device_note_key))
+                self.device_note.show()
+                return
             try:
-                (base / "torch.ini").write_text(
-                    f"use={self.combo_device.currentText()}\n", encoding="utf-8")
+                (base / "torch.ini").write_text(f"use={device}\n", encoding="utf-8")
             except OSError:
                 # 原先静默吞掉（只读安装目录时会发生），用户只会看到"切换没生效"
                 log_exception("写 torch.ini 失败（推理引擎切换未生效）")
                 return
-            self.label_status.setText("推理引擎已切换，重启 uvr-lite 后生效。")
+            applied = refresh_torch_paths()
+            self._device_note_key = "engine.switched_live" if applied else "engine.switched"
+            self.device_note.setText(self._tr(self._device_note_key))
+            self.device_note.show()
 
-    # ---------- 模型下载 ----------
+    # ---------- 模型管理、自定义导入、下载与硬件推荐 ----------
 
-    def _refresh_model_banner(self) -> None:
-        model = self.combo_model.currentData()
-        ready = model_file(model).exists()
-        self.banner.setVisible(not ready)
-        if not ready:
-            label = MODEL_LABELS.get(model, model)
-            self.label_banner.setText(f"模型「{label}」未下载，下载后即可开始分离。")
+    def _model_size_mb(self, key: str, installed: bool, disk_bytes: int) -> int:
+        if installed and disk_bytes > 0:
+            return max(1, round(disk_bytes / 1e6))
+        if is_custom_model(key):
+            entry = get_custom_model(key)
+            return int(entry["size_mb"]) if entry else 0
+        return int(MODELS[key]["size_mb"])
 
-    def _start_download(self) -> None:
-        model = self.combo_model.currentData()
-        self._dl_worker = ModelDownloadWorker(model)
+    def _model_display_text(self, key: str, custom_entry: dict | None = None) -> str:
+        if is_custom_model(key):
+            entry = custom_entry or get_custom_model(key)
+            if entry is None:
+                return key
+            installed = bool(entry["installed"])
+            mb = max(1, int(entry["size_mb"])) if entry["size_mb"] else 1
+            tag = self._tr("model.tag_installed" if installed else "model.tag_missing", mb=mb)
+            name = self._tr("custom.prefix_label", name=entry["display_name"])
+            return f"{name}  [{tag}]"
+        installed, disk_bytes, _ = model_status(key)
+        mb = self._model_size_mb(key, installed, disk_bytes)
+        tag = self._tr("model.tag_installed" if installed else "model.tag_missing", mb=mb)
+        return f"{model_label(key, self._lang)}  [{tag}]"
+
+    def _refresh_models_ui(self, *, update_banner: bool = True) -> None:
+        """同步模型下拉（内置 + 自定义）、当前模型硬件提示、以及设置页硬件推荐表。"""
+        customs = list_custom_models()
+        prev_key = str(self.combo_model.currentData() or DEFAULT_MODEL)
+        self.combo_model.blockSignals(True)
+        self.combo_model.clear()
+        for key in MODEL_ORDER:
+            self.combo_model.addItem(self._model_display_text(key), key)
+        for entry in customs:
+            self.combo_model.addItem(self._model_display_text(entry["key"], entry), entry["key"])
+        idx = self.combo_model.findData(prev_key)
+        if idx < 0:
+            idx = self.combo_model.findData(DEFAULT_MODEL)
+        self.combo_model.setCurrentIndex(max(0, idx))
+        self.combo_model.blockSignals(False)
+        self._refresh_model_banner(update_banner=update_banner)
+        self._refresh_models_table(customs)
+
+    def _refresh_models_table(self, customs: list[dict] | None = None) -> None:
+        """刷新设置页「模型管理与硬件性能推荐」环境摘要与内置+自定义矩阵。"""
+        if customs is None:
+            customs = list_custom_models()
+        cuda_installed = cuda_torch_installed()
+        if cuda_uninstall_pending():
+            cuda_state = self._tr("models.cuda_state_pending")
+        elif cuda_installed:
+            cuda_state = self._tr("models.cuda_state_installed")
+        else:
+            cuda_state = self._tr("models.cuda_state_missing")
+        cores = os.cpu_count() or 1
+        if self._gpu is not None:
+            env_text = self._tr(
+                "models.env_line_gpu",
+                cores=cores,
+                gpu=self._gpu.name,
+                vram=self._gpu.vram_gb,
+                cuda_state=cuda_state,
+            )
+        else:
+            env_text = self._tr(
+                "models.env_line_nogpu", cores=cores, cuda_state=cuda_state
+            )
+        self.label_hw_env.setText(env_text)
+        self.table_models.setHorizontalHeaderLabels([
+            self._tr("models.col_model"),
+            self._tr("models.col_role"),
+            self._tr("models.col_size"),
+            self._tr("models.col_hw"),
+            self._tr("models.col_action"),
+        ])
+        dl_running = self._is_thread_running(getattr(self, "_dl_thread", None))
+        rec_key = recommended_model_key(self._gpu, cuda_installed)
+        total_rows = len(MODEL_ORDER) + len(customs)
+        row_h = 38
+        self.table_models.setRowCount(total_rows)
+        self.table_models.setFixedHeight(34 + row_h * total_rows + 4)
+        self._table_action_btns.clear()
+
+        for r, key in enumerate(MODEL_ORDER):
+            self.table_models.setRowHeight(r, row_h)
+            installed, disk_bytes, _ = model_status(key)
+            mb = self._model_size_mb(key, installed, disk_bytes)
+            name_text = model_label(key, self._lang)
+            if key == rec_key:
+                name_text = f"{name_text}  {self._tr('models.badge_recommended')}"
+            full_hw = self._tr(f"hw.{key}")
+            cells = (
+                name_text,
+                self._tr(f"table.{key}.role"),
+                self._tr("models.size_mb", mb=mb),
+                self._tr(f"table.{key}.hw"),
+            )
+            for c, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                if c == 0 and key == rec_key:
+                    item.setForeground(QColor(TOKENS["accent"]))
+                elif c == 2:
+                    item.setTextAlignment(Qt.AlignCenter)
+                elif c == 3:
+                    item.setToolTip(full_hw)
+                self.table_models.setItem(r, c, item)
+            btn = QPushButton(self.table_models)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, k=key: self._on_table_model_action(k))
+            if dl_running and self._dl_model == key:
+                btn.setText(self._tr("models.btn_cancel_dl"))
+                btn.setObjectName("quiet")
+            elif installed:
+                btn.setText(self._tr("models.btn_uninstall"))
+                btn.setObjectName("quiet")
+            else:
+                btn.setText(self._tr("models.btn_install"))
+                btn.setObjectName("add")
+            self.table_models.setCellWidget(r, 4, btn)
+            self._table_action_btns[key] = btn
+
+        for offset, entry in enumerate(customs):
+            r = len(MODEL_ORDER) + offset
+            self.table_models.setRowHeight(r, row_h)
+            key = entry["key"]
+            mb = max(1, int(entry["size_mb"])) if entry["size_mb"] else 1
+            hw_key = "custom.hw_cpu" if entry["cpu_viable"] else "custom.hw_gpu"
+            hw_text = self._tr(
+                hw_key, arch=entry["model_type"], mb=mb, vram=entry["vram_min_gb"],
+            )
+            cells = (
+                self._tr("custom.prefix_label", name=entry["display_name"]),
+                self._tr("custom.role", arch=entry["model_type"]),
+                self._tr("models.size_mb", mb=mb),
+                hw_text,
+            )
+            for c, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                if c == 2:
+                    item.setTextAlignment(Qt.AlignCenter)
+                elif c == 3:
+                    item.setToolTip(hw_text)
+                self.table_models.setItem(r, c, item)
+            btn = QPushButton(self._tr("custom.btn_remove"), self.table_models)
+            btn.setObjectName("quiet")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, k=key: self._on_table_model_action(k))
+            self.table_models.setCellWidget(r, 4, btn)
+            self._table_action_btns[key] = btn
+
+    def _refresh_model_banner(self, _index: int = 0, *, update_banner: bool = True) -> None:
+        model = str(self.combo_model.currentData() or DEFAULT_MODEL)
+        if is_custom_model(model):
+            entry = get_custom_model(model)
+            if entry is None:
+                self._select_data(self.combo_model, DEFAULT_MODEL)
+                model = DEFAULT_MODEL
+            else:
+                mb = max(1, int(entry["size_mb"])) if entry["size_mb"] else 1
+                self.preset_note.setText(
+                    entry["note"] or self._tr("custom.hint_default", arch=entry["model_type"])
+                )
+                hw_key = "custom.hw_cpu" if entry["cpu_viable"] else "custom.hw_gpu"
+                hw_text = self._tr(
+                    hw_key, arch=entry["model_type"], mb=mb, vram=entry["vram_min_gb"],
+                )
+                warn = (not entry["cpu_viable"]) and (not cuda_torch_installed())
+                self.preset_hw_note.setText(
+                    self._tr("model.hw_cpu_warn", hw=hw_text) if warn else hw_text
+                )
+                warn_val = "true" if warn else "false"
+                if self.preset_hw_note.property("warn") != warn_val:
+                    self.preset_hw_note.setProperty("warn", warn_val)
+                    self.preset_hw_note.style().unpolish(self.preset_hw_note)
+                    self.preset_hw_note.style().polish(self.preset_hw_note)
+                self.btn_model_action.setText(self._tr("custom.btn_remove_size", mb=mb))
+                if update_banner:
+                    self._dl_failed_model = None
+                    self.banner.setVisible(not entry["installed"])
+                    self.btn_download.setVisible(False)
+                    if not entry["installed"]:
+                        self.label_banner.setText(
+                            self._tr("custom.missing_banner", label=entry["display_name"])
+                        )
+                        self.label_banner.setToolTip("")
+                return
+
+        self.preset_note.setText(self._tr(f"hint.{model}"))
+        hw_text = self._tr(f"hw.{model}")
+        warn = (not MODELS[model]["cpu_viable"]) and (not cuda_torch_installed())
+        self.preset_hw_note.setText(
+            self._tr("model.hw_cpu_warn", hw=hw_text) if warn else hw_text
+        )
+        warn_val = "true" if warn else "false"
+        if self.preset_hw_note.property("warn") != warn_val:
+            self.preset_hw_note.setProperty("warn", warn_val)
+            self.preset_hw_note.style().unpolish(self.preset_hw_note)
+            self.preset_hw_note.style().polish(self.preset_hw_note)
+        installed, disk_bytes, _ = model_status(model)
+        mb = self._model_size_mb(model, installed, disk_bytes)
+        if installed:
+            self.btn_model_action.setText(self._tr("model.btn_uninstall_size", mb=mb))
+        else:
+            self.btn_model_action.setText(self._tr("model.btn_download_size", mb=mb))
+        if update_banner:
+            self._dl_failed_model = None
+            self.btn_download.setVisible(True)
+            self.banner.setVisible(not installed)
+            self.label_banner.setToolTip("")
+            if not installed:
+                label = model_label(model, self._lang)
+                self.label_banner.setText(self._tr("banner.missing", label=label))
+
+    def _open_hw_guide(self) -> None:
+        self.mode_tabs.setCurrentIndex(MODE_SETTINGS)
+        self.settings_scroll.ensureWidgetVisible(self.models_box)
+
+    def _import_custom_model_clicked(self) -> None:
+        if self._busy or self._is_thread_running(getattr(self, "_dl_thread", None)):
+            return
+        dlg = _CustomModelDialog(self, self._lang)
+        if dlg.exec() != QDialog.Accepted or dlg.created_entry is None:
+            return
+        entry = dlg.created_entry
+        self._refresh_models_ui()
+        self._select_data(self.combo_model, entry["key"])
+        self._sync_action_state()
+        if not self._busy:
+            self.label_status.setText(
+                self._tr(
+                    "custom.imported_status",
+                    name=entry["display_name"],
+                    mb=max(1, int(entry["size_mb"])),
+                )
+            )
+
+    def _on_model_action_clicked(self) -> None:
+        model = str(self.combo_model.currentData() or DEFAULT_MODEL)
+        if is_custom_model(model) or model_status(model)[0]:
+            self._uninstall_model_clicked(model)
+        else:
+            self._start_download(model)
+
+    def _on_table_model_action(self, model_key: str) -> None:
+        if (
+            self._is_thread_running(getattr(self, "_dl_thread", None))
+            and self._dl_model == model_key
+        ):
+            self._cancel_download()
+            return
+        if is_custom_model(model_key) or model_status(model_key)[0]:
+            self._uninstall_model_clicked(model_key)
+        else:
+            self._start_download(model_key)
+
+    def _uninstall_model_clicked(self, model_key: str) -> None:
+        if self._busy or self._is_thread_running(getattr(self, "_dl_thread", None)):
+            return
+        if is_custom_model(model_key):
+            entry = get_custom_model(model_key)
+            if entry is None:
+                self._refresh_models_ui()
+                return
+            mb = max(1, int(entry["size_mb"])) if entry["size_mb"] else 1
+            name = entry["display_name"]
+            ans = QMessageBox.question(
+                self,
+                self._tr("custom.remove_title"),
+                self._tr("custom.remove_confirm", name=name, mb=mb),
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+            freed = uninstall_model(model_key)
+            freed_mb = max(1, round(freed / 1e6)) if freed > 0 else mb
+            self._refresh_models_ui()
+            self._sync_action_state()
+            if not self._busy:
+                self.label_status.setText(
+                    self._tr("custom.removed_status", name=name, mb=freed_mb)
+                )
+            return
+
+        installed, disk_bytes, _ = model_status(model_key)
+        if not installed:
+            self._refresh_models_ui()
+            return
+        mb = self._model_size_mb(model_key, installed, disk_bytes)
+        label = model_label(model_key, self._lang)
+        ans = QMessageBox.question(
+            self,
+            self._tr("model.uninstall_title"),
+            self._tr("model.uninstall_confirm", label=label, mb=mb),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        freed = uninstall_model(model_key)
+        freed_mb = max(1, round(freed / 1e6)) if freed > 0 else mb
+        self._refresh_models_ui()
+        self._sync_action_state()
+        if not self._busy:
+            self.label_status.setText(
+                self._tr("model.uninstalled_status", label=label, mb=freed_mb)
+            )
+
+    def _on_banner_download_clicked(self) -> None:
+        if self._is_thread_running(getattr(self, "_dl_thread", None)):
+            self._cancel_download()
+        else:
+            self._start_download(self._dl_failed_model)
+
+    def _start_download(self, model_name: str | None = None) -> None:
+        if self._is_thread_running(getattr(self, "_dl_thread", None)):
+            return
+        model = str(model_name or self.combo_model.currentData() or DEFAULT_MODEL)
+        if is_custom_model(model):
+            return
+        self._release_thread(getattr(self, "_dl_thread", None), 3000)
+        self._dl_model = model
+        self._dl_failed_model = None
+        self._dl_worker = ModelDownloadWorker(model, lang=self._lang)
         self._dl_thread = QThread(self)
         self._dl_worker.moveToThread(self._dl_thread)
         self._dl_thread.started.connect(self._dl_worker.run)
@@ -955,76 +2303,165 @@ class MainWindow(QMainWindow):
         self._dl_thread.finished.connect(self._dl_thread.deleteLater)
         self._dl_thread.finished.connect(self._dl_worker.deleteLater)
 
-        self.btn_download.setText("取消下载")
-        self.btn_download.clicked.disconnect()
-        self.btn_download.clicked.connect(self._cancel_download)
+        self._dl_cancelling = False
+        self.banner.setVisible(True)
+        self.btn_download.setVisible(True)
+        self.btn_download.setText(self._tr("banner.btn_cancel"))
         self.dl_progress.setVisible(True)
         self.dl_progress.setValue(0)
-        self.label_banner.setText("正在下载模型…（可取消，断点续传）")
+        self._dl_speed.reset()
+        self.label_banner.setText(self._tr("banner.downloading"))
+        self.label_banner.setToolTip("")
+        self.label_models_dl.setText(self._tr("banner.downloading"))
+        self.label_models_dl.show()
         self._dl_thread.start()
+        self._refresh_models_table()
+        self._sync_action_state()
 
     def _cancel_download(self) -> None:
         if self._dl_worker is not None:
+            self._dl_cancelling = True
             self._dl_worker.cancel()
-            self.btn_download.setEnabled(False)
-            self.label_banner.setText("正在取消…")
+            self._sync_action_state()
+            self.label_banner.setText(self._tr("banner.cancelling"))
+            self.label_models_dl.setText(self._tr("banner.cancelling"))
 
     def _on_dl_progress(self, done, total) -> None:
         pct = int(done / total * 100) if total else 0
         self.dl_progress.setValue(pct)
+        spd = format_speed(self._dl_speed.update(int(done)))
+        speed_txt = f" · {spd}" if spd else ""
         self.label_banner.setText(
-            f"正在下载模型… {done / 1e6:.0f}/{total / 1e6:.0f} MB（{pct}%，可取消）")
+            self._tr(
+                "banner.downloading_pct",
+                done=done / 1e6, total=total / 1e6, pct=pct, speed=speed_txt,
+            )
+        )
+        if self._dl_model:
+            self.label_models_dl.setText(
+                self._tr(
+                    "models.dl_progress_inline",
+                    label=model_label(self._dl_model, self._lang),
+                    done=done / 1e6,
+                    total=total / 1e6,
+                    pct=pct,
+                    speed=speed_txt,
+                )
+            )
+            btn = self._table_action_btns.get(self._dl_model)
+            if btn is not None and not self._dl_cancelling:
+                btn.setText(self._tr("models.btn_cancel_pct", pct=pct))
 
     def _on_dl_finished(self, ok, error) -> None:
-        self._dl_thread.quit()
-        self._dl_thread.wait(3000)
+        self._release_thread(getattr(self, "_dl_thread", None), 3000)
+        failed_model = self._dl_model
+        self._dl_cancelling = False
+        self._dl_model = None
+        if self._closing:
+            return
         self.dl_progress.setVisible(False)
-        self.btn_download.setEnabled(not self._busy)
-        self.btn_download.setText("下载模型")
-        self.btn_download.clicked.disconnect()
-        self.btn_download.clicked.connect(self._start_download)
+        self.label_models_dl.hide()
+        self.btn_download.setVisible(True)
+        self.btn_download.setText(self._tr("banner.btn_download"))
         if ok:
-            self._refresh_model_banner()  # 成功 → 提示条消失
-            self.label_status.setText("模型下载完成，可以开始分离了。")
+            self._dl_failed_model = None
+            self._refresh_models_ui()
+            if not self._busy:
+                self.label_status.setText(self._tr("banner.done_status"))
         else:
+            self._dl_failed_model = failed_model
+            self._refresh_models_ui(update_banner=False)
             self.banner.setVisible(True)
             self.label_banner.setText(
-                f"模型下载未完成：{_short_error(error)}（失败原因见日志，点击重试）")
-            # 提示条只有一行、放不下详情（也不该把绝对路径塞进去撑坏这一行）：
-            # 完整原因留给日志，用户从底部「查看日志」进入文件夹
-            self.label_banner.setToolTip("点窗口底部「查看日志」可以看到完整失败原因。")
+                self._tr("banner.failed", err=_short_error(error, self._lang))
+            )
+            self.label_banner.setToolTip(self._tr("banner.failed_tooltip"))
             _log().warning("模型下载失败: %s", error)
+        self._sync_action_state()
 
-    # ---------- CUDA 引擎下载 ----------
+    # ---------- CUDA 引擎下载 / 卸载 ----------
 
     def _refresh_engine_status(self) -> None:
-        """按安装状态刷新「推理引擎」区：已装 / 可下载 / 当前环境不支持。
-
-        平台不匹配时（内置 wheel 只有 cp312/win_amd64）不装也不报错的静默态，
-        而是禁用按钮 + 直说原因——用户点下去才在 worker 线程里看到错误，等于
-        白等一趟（见 download.cuda_engine_requirements）。
-        """
-        if cuda_torch_installed():
-            self.label_engine.setText("CUDA 引擎已安装 ✓（设备选「自动」将优先 GPU 加速）")
-            self.btn_cuda.setText("已安装")
+        """按安装状态刷新「推理引擎」区：待重启卸载 / 已装（可卸载）/ 不支持 / 可下载。"""
+        if cuda_uninstall_pending():
+            self.label_engine.setText(self._tr("engine.pending_uninstall"))
+            self.label_engine.setToolTip("")
+            self.btn_cuda.setText(self._tr("engine.btn_pending_uninstall"))
+            self.btn_cuda.setToolTip("")
             self.btn_cuda.setEnabled(False)
+        elif cuda_torch_installed():
+            disk_bytes = cuda_torch_disk_size()
+            self.label_engine.setText(self._tr("engine.installed"))
+            self.label_engine.setToolTip("")
+            if disk_bytes > 0:
+                self.btn_cuda.setText(
+                    self._tr("engine.btn_uninstall_size", gb=disk_bytes / 1e9)
+                )
+            else:
+                self.btn_cuda.setText(self._tr("engine.btn_uninstall"))
+            self.btn_cuda.setToolTip("")
+            self.btn_cuda.setEnabled(not self._busy)
         elif not cuda_engine_supported():
-            reason = cuda_engine_block_reason()
-            # 状态栏一行只放首句；完整文案（含「怎么办」①②）进 tooltip
-            self.label_engine.setText(
-                f"当前环境不支持 CUDA 引擎 — {reason.split('。')[0]}。")
-            self.btn_cuda.setText("不可用")
+            reason = cuda_engine_block_reason(lang=self._lang)
+            self.label_engine.setText(self._tr("engine.unsupported"))
+            self.label_engine.setToolTip(reason)
+            self.btn_cuda.setText(self._tr("engine.btn_unavailable"))
             self.btn_cuda.setEnabled(False)
             self.btn_cuda.setToolTip(reason)
         else:
-            self.label_engine.setText(
-                "CUDA 引擎未安装 — 下载约 3.3 GB 后可用 GPU 加速（NVIDIA 显卡）")
-            self.btn_cuda.setText("下载 CUDA 引擎")
-            self.btn_cuda.setEnabled(True)
+            self.label_engine.setText(self._tr("engine.not_installed"))
+            self.label_engine.setToolTip("")
+            self.btn_cuda.setText(self._tr("engine.btn_download"))
+            self.btn_cuda.setEnabled(not self._busy)
             self.btn_cuda.setToolTip("")
 
+    def _on_cuda_button_clicked(self) -> None:
+        if self._is_thread_running(getattr(self, "_cuda_thread", None)):
+            self._cancel_cuda_download()
+        elif cuda_torch_installed():
+            self._uninstall_cuda_clicked()
+        else:
+            self._start_cuda_download()
+
+    def _uninstall_cuda_clicked(self) -> None:
+        if self._busy or self._is_thread_running(getattr(self, "_cuda_thread", None)):
+            return
+        disk_bytes = cuda_torch_disk_size()
+        gb = max(0.1, disk_bytes / 1e9) if disk_bytes > 0 else 4.7
+        ans = QMessageBox.question(
+            self,
+            self._tr("engine.uninstall_title"),
+            self._tr("engine.uninstall_confirm", gb=gb),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        result = uninstall_cuda_torch()
+        if self.combo_device.currentText() == "cuda":
+            self._select_data(self.combo_device, "auto")
+            self._save_settings()
+        self._refresh_engine_status()
+        self._refresh_models_ui(
+            update_banner=not self._is_thread_running(getattr(self, "_dl_thread", None))
+        )
+        self._sync_action_state()
+        if result == "removed":
+            QMessageBox.information(
+                self, self._tr("engine.uninstall_title"), self._tr("engine.uninstall_removed")
+            )
+        elif result == "pending_restart":
+            QMessageBox.information(
+                self,
+                self._tr("engine.uninstall_title"),
+                self._tr("engine.uninstall_pending_msg", gb=gb),
+            )
+
     def _start_cuda_download(self) -> None:
-        self._cuda_worker = CudaTorchWorker(repo_root())
+        if self._is_thread_running(getattr(self, "_cuda_thread", None)):
+            return
+        self._release_thread(getattr(self, "_cuda_thread", None), 3000)
+        self._cuda_worker = CudaTorchWorker(repo_root(), lang=self._lang)
         self._cuda_thread = QThread(self)
         self._cuda_worker.moveToThread(self._cuda_thread)
         self._cuda_thread.started.connect(self._cuda_worker.run)
@@ -1033,63 +2470,326 @@ class MainWindow(QMainWindow):
         self._cuda_thread.finished.connect(self._cuda_thread.deleteLater)
         self._cuda_thread.finished.connect(self._cuda_worker.deleteLater)
 
-        self.btn_cuda.setText("取消下载")
-        self.btn_cuda.clicked.disconnect()
-        self.btn_cuda.clicked.connect(self._cancel_cuda_download)
+        self._cuda_cancelling = False
+        self.btn_cuda.setText(self._tr("banner.btn_cancel"))
         self.cuda_progress.setVisible(True)
         self.cuda_progress.setValue(0)
-        self.label_engine.setText("正在下载 CUDA 引擎…（可取消，断点续传）")
+        self._cuda_speed.reset()
+        self.label_engine.setText(self._tr("engine.downloading"))
+        self.label_engine.setToolTip("")
         self._cuda_thread.start()
+        self._sync_action_state()
 
     def _cancel_cuda_download(self) -> None:
         if self._cuda_worker is not None:
+            self._cuda_cancelling = True
             self._cuda_worker.cancel()
-            self.btn_cuda.setEnabled(False)
-            self.label_engine.setText("正在取消…")
+            self._sync_action_state()
+            self.label_engine.setText(self._tr("banner.cancelling"))
 
     def _on_cuda_progress(self, done, total) -> None:
         pct = int(done / total * 100) if total else 0
         self.cuda_progress.setValue(pct)
+        spd = format_speed(self._cuda_speed.update(int(done)))
+        speed_txt = f" · {spd}" if spd else ""
         self.label_engine.setText(
-            f"CUDA 引擎安装中… {pct}%（下载 + 解压，可取消）")
+            self._tr("engine.installing_pct", pct=pct, speed=speed_txt)
+        )
 
     def _on_cuda_finished(self, ok, error) -> None:
-        self._cuda_thread.quit()
-        self._cuda_thread.wait(3000)
+        self._release_thread(getattr(self, "_cuda_thread", None), 3000)
+        self._cuda_cancelling = False
+        if self._closing:
+            return
         self.cuda_progress.setVisible(False)
-        self.btn_cuda.setEnabled(True)
-        self.btn_cuda.setText("下载 CUDA 引擎")
-        self.btn_cuda.clicked.disconnect()
-        self.btn_cuda.clicked.connect(self._start_cuda_download)
         self._refresh_engine_status()
-        if self._busy:
-            self.btn_cuda.setEnabled(False)
+        self._refresh_models_ui(
+            update_banner=not self._is_thread_running(getattr(self, "_dl_thread", None))
+        )
+        self._sync_action_state()
         if ok:
+            applied = refresh_torch_paths() and self.combo_device.currentText() != "cpu"
+            if applied:
+                self.device_note.hide()
+            msg_key = "engine.installed_ready_msg" if applied else "engine.installed_msg"
             QMessageBox.information(
-                self, "CUDA 引擎已安装",
-                "CUDA 引擎安装完成。重启 uvr-lite 后，设备选择「自动」将优先使用 GPU 加速。")
+                self, self._tr("engine.installed_title"),
+                self._tr(msg_key))
         else:
             self.label_engine.setText(
-                f"CUDA 引擎下载未完成：{_short_error(error)}（失败原因见日志，点击重试）")
-            # 这一行塞不下详情也塞不下路径：完整原因在日志里
-            self.label_engine.setToolTip("点窗口底部「查看日志」可以看到完整失败原因。")
-            # 3.3GB 下载失败的原因（源不可用/磁盘满/解压被拦）只有日志里有
+                self._tr("engine.failed", err=_short_error(error, self._lang))
+            )
+            self.label_engine.setToolTip(self._tr("banner.failed_tooltip"))
             _log().warning("CUDA 引擎下载失败: %s", error)
+
+    # ---------- GitHub 覆盖更新 ----------
+
+    def _update_mode(self) -> str:
+        val = str(self.combo_update_mode.currentData() or "notify")
+        return val if val in UPDATE_MODES else "notify"
+
+    def _on_update_mode_changed(self) -> None:
+        self.settings.setValue("update_mode", self._update_mode())
+
+    def _can_overlay_update(self) -> bool:
+        return bool(
+            self._upd_info
+            and self._upd_info.asset_url
+            and self._upd_info.asset_sha256
+            and is_installed_app()
+        )
+
+    def _refresh_update_ui(self) -> None:
+        """同步设置页更新状态文案、操作按钮及顶部跨页更新提醒条。"""
+        checking = self._is_thread_running(getattr(self, "_upd_check_thread", None))
+        downloading = self._is_thread_running(getattr(self, "_upd_dl_thread", None))
+        self.btn_check_update.setText(
+            self._tr("update.btn_checking" if checking else "update.btn_check")
+        )
+        self.btn_update_cancel.setText(self._tr("update.btn_cancel"))
+        self.btn_update_cancel.setVisible(downloading)
+
+        if checking:
+            self.label_update_status.setText(self._tr("update.status_checking"))
+            self.btn_update_action.hide()
+            return
+        if downloading:
+            self.btn_update_action.hide()
+            return
+
+        if self._upd_status_state == "failed":
+            self.label_update_status.setText(
+                self._tr("update.status_failed", err=_short_error(self._upd_last_err, self._lang))
+            )
+            if self._upd_info is not None:
+                ver = self._upd_info.version
+                btn_key = (
+                    "update.btn_install_now"
+                    if self._can_overlay_update()
+                    else "update.btn_open_release"
+                )
+                self.btn_update_action.setText(self._tr(btn_key))
+                self.btn_update_action.show()
+                self.label_update_banner.setText(self._tr("update.banner_available", version=ver))
+                self.btn_update_banner_action.setText(self._tr(btn_key))
+            else:
+                self.btn_update_action.hide()
+            return
+
+        if self._upd_info is not None:
+            ver = self._upd_info.version
+            ready = bool(self._upd_ready_path and self._upd_ready_path.is_file())
+            if ready and self._can_overlay_update():
+                self.label_update_status.setText(self._tr("update.status_ready", version=ver))
+                self.btn_update_action.setText(self._tr("update.btn_restart_install"))
+                self.label_update_banner.setText(self._tr("update.banner_ready", version=ver))
+                self.btn_update_banner_action.setText(self._tr("update.btn_restart_install"))
+            elif self._can_overlay_update():
+                self.label_update_status.setText(self._tr("update.status_available", version=ver))
+                self.btn_update_action.setText(self._tr("update.btn_install_now"))
+                self.label_update_banner.setText(self._tr("update.banner_available", version=ver))
+                self.btn_update_banner_action.setText(self._tr("update.btn_install_now"))
+            else:
+                self.label_update_status.setText(self._tr("update.status_available", version=ver))
+                self.btn_update_action.setText(self._tr("update.btn_open_release"))
+                self.label_update_banner.setText(self._tr("update.banner_available", version=ver))
+                self.btn_update_banner_action.setText(self._tr("update.btn_open_release"))
+            self.btn_update_action.show()
+            return
+
+        self.btn_update_action.hide()
+        if self._upd_status_state == "latest":
+            self.label_update_status.setText(
+                self._tr("update.status_latest", version=__version__)
+            )
+        else:
+            self.label_update_status.setText(
+                self._tr("update.status_idle", version=__version__)
+            )
+
+    def _check_update_silent(self) -> None:
+        self._start_update_check(manual=False)
+
+    def _check_update_manual(self) -> None:
+        self._start_update_check(manual=True)
+
+    def _start_update_check(self, *, manual: bool) -> None:
+        if self._is_thread_running(getattr(self, "_upd_check_thread", None)):
+            return
+        if self._is_thread_running(getattr(self, "_upd_dl_thread", None)):
+            return
+        self._release_thread(getattr(self, "_upd_check_thread", None), 1500)
+        self._upd_manual = manual
+        self._upd_check_worker = UpdateCheckWorker(timeout=15.0 if manual else 6.0)
+        self._upd_check_thread = QThread(self)
+        self._upd_check_worker.moveToThread(self._upd_check_thread)
+        self._upd_check_thread.started.connect(self._upd_check_worker.run)
+        self._upd_check_worker.checked.connect(self._on_update_checked)
+        self._upd_check_thread.finished.connect(self._upd_check_thread.deleteLater)
+        self._upd_check_thread.finished.connect(self._upd_check_worker.deleteLater)
+        self._upd_check_thread.start()
+        self._refresh_update_ui()
+        self._sync_action_state()
+
+    def _on_update_checked(self, info: UpdateInfo | None, error: str) -> None:
+        self._release_thread(self._upd_check_thread, 1500)
+        if self._closing:
+            return
+        if error:
+            _log().warning("检查更新失败: %s", error)
+            if self._upd_manual:
+                self._upd_status_state = "failed"
+                self._upd_last_err = error
+        elif info is None:
+            self._upd_info = None
+            self._upd_ready_path = None
+            self.update_banner.hide()
+            if self._upd_manual:
+                self._upd_status_state = "latest"
+        else:
+            self._upd_info = info
+            self._upd_ready_path = None
+            self._upd_status_state = "available"
+            self._refresh_update_ui()
+            if self._update_mode() == "auto" and self._can_overlay_update():
+                self._start_update_download()
+                return
+            self.update_banner.show()
+        self._refresh_update_ui()
+        self._sync_action_state()
+
+    def _start_update_download(self) -> None:
+        if self._upd_info is None or not self._can_overlay_update():
+            return
+        if self._is_thread_running(getattr(self, "_upd_dl_thread", None)):
+            return
+        self._release_thread(getattr(self, "_upd_dl_thread", None), 3000)
+        self._upd_dl_worker = UpdateDownloadWorker(self._upd_info, lang=self._lang)
+        self._upd_dl_thread = QThread(self)
+        self._upd_dl_worker.moveToThread(self._upd_dl_thread)
+        self._upd_dl_thread.started.connect(self._upd_dl_worker.run)
+        self._upd_dl_worker.progress.connect(self._on_update_dl_progress)
+        self._upd_dl_worker.finished.connect(self._on_update_dl_finished)
+        self._upd_dl_thread.finished.connect(self._upd_dl_thread.deleteLater)
+        self._upd_dl_thread.finished.connect(self._upd_dl_worker.deleteLater)
+        self._upd_cancelling = False
+        self._upd_speed.reset()
+        ver = self._upd_info.version
+        self.label_update_status.setText(self._tr("update.status_downloading", version=ver))
+        self.label_update_banner.setText(
+            self._tr("update.banner_downloading", version=ver, pct=0, speed="")
+        )
+        self.btn_update_banner_action.setText(self._tr("update.btn_download"))
+        self.update_banner.show()
+        self._upd_dl_thread.start()
+        self._refresh_update_ui()
+        self._sync_action_state()
+
+    def _cancel_update_download(self) -> None:
+        if self._upd_dl_worker is not None:
+            self._upd_cancelling = True
+            self._upd_dl_worker.cancel()
+            self._sync_action_state()
+
+    def _on_update_dl_progress(self, done, total) -> None:
+        if self._upd_info is None or self._closing:
+            return
+        ver = self._upd_info.version
+        pct = int(done / total * 100) if total else 0
+        spd = format_speed(self._upd_speed.update(int(done)))
+        speed_txt = f" · {spd}" if spd else ""
+        self.label_update_status.setText(
+            self._tr(
+                "update.status_downloading_pct",
+                version=ver,
+                done=done / 1e6,
+                total=total / 1e6,
+                pct=pct,
+                speed=speed_txt,
+            )
+        )
+        self.label_update_banner.setText(
+            self._tr("update.banner_downloading", version=ver, pct=pct, speed=speed_txt)
+        )
+
+    def _on_update_dl_finished(self, ok: bool, payload: str) -> None:
+        self._release_thread(self._upd_dl_thread, 3000)
+        self._upd_cancelling = False
+        if self._closing:
+            return
+        if ok and payload:
+            self._upd_ready_path = Path(payload)
+            self._upd_status_state = "ready"
+            self._refresh_update_ui()
+            self.update_banner.show()
+        else:
+            self._upd_ready_path = None
+            self._upd_status_state = "failed"
+            self._upd_last_err = payload
+            self._refresh_update_ui()
+        self._sync_action_state()
+
+    def _apply_or_download_update(self) -> None:
+        if self._upd_info is None:
+            return
+        if not self._can_overlay_update():
+            QDesktopServices.openUrl(QUrl(self._upd_info.release_url))
+            return
+        if not (self._upd_ready_path and self._upd_ready_path.is_file()):
+            self._start_update_download()
+            return
+        if self._busy or self._any_task_thread_running():
+            QMessageBox.information(
+                self, self._tr("update.busy_title"), self._tr("update.busy_body")
+            )
+            return
+        ans = QMessageBox.question(
+            self,
+            self._tr("update.confirm_title"),
+            self._tr("update.confirm_body", version=self._upd_info.version),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            launch_overlay_installer(self._upd_ready_path)
+        except Exception as e:
+            log_exception("启动覆盖更新安装程序失败")
+            QMessageBox.warning(
+                self,
+                self._tr("update.confirm_title"),
+                self._tr("update.launch_fail", err=str(e)),
+            )
+            return
+        self.close()
+        if not self._close_after_stop:
+            QApplication.quit()
 
     # ---------- 任务控制 ----------
 
     def _start_clicked(self) -> None:
-        if self.combo_mode.currentIndex() == MODE_COMBINE:
+        if self.mode_tabs.currentIndex() == MODE_COMBINE:
             self._mix_start_clicked()
             return
         if not self._paths:
-            QMessageBox.information(self, "提示", "请先添加音频文件（选择文件/文件夹或拖拽）。")
+            QMessageBox.information(self, self._tr("msg.info_title"), self._tr("msg.no_files"))
             return
-        model = self.combo_model.currentData()
-        if not model_file(model).exists():
+        model = str(self.combo_model.currentData() or DEFAULT_MODEL)
+        if is_custom_model(model):
+            entry = get_custom_model(model)
+            if entry is None or not entry["installed"]:
+                QMessageBox.warning(
+                    self,
+                    self._tr("custom.missing_msg_title"),
+                    self._tr("custom.missing_msg_body"),
+                )
+                self._refresh_models_ui()
+                return
+        elif not model_file(model).exists():
             QMessageBox.information(
-                self, "模型未下载",
-                "请先点击顶部「下载模型」按钮下载该模型的权重，再开始分离。")
+                self, self._tr("msg.model_missing_title"),
+                self._tr("msg.model_missing_body"))
             self._refresh_model_banner()
             return
         out_dir = self.edit_out.text().strip() or str(Path.cwd() / "output")
@@ -1102,13 +2802,16 @@ class MainWindow(QMainWindow):
         # 主线程仍不 import torch。auto/cpu 不拦截。
         bundled_cpu = (repo_root() / "torch_cpu").is_dir()
         if device == "cuda" and bundled_cpu and not cuda_torch_installed():
-            self.label_status.setText(
-                "未安装 CUDA 引擎，无法使用 CUDA 设备。"
-                "请先下载 CUDA 引擎，或改用「自动」/「CPU」。"
-            )
+            self.label_status.setText(self._tr("engine.cuda_missing_status"))
+            return
+        if bundled_cpu:
+            refresh_torch_paths()
+        if device == "cuda" and loaded_torch_is_cpu_only():
+            msg = self._tr("engine.cuda_restart_required")
+            self.label_status.setText(msg)
+            QMessageBox.warning(self, self._tr("msg.info_title"), msg)
             return
 
-        quality_name = self.combo_quality.currentData() or QUALITY_STANDARD
         params = SeparationParams(
             model_name=model,
             device=device,
@@ -1117,15 +2820,15 @@ class MainWindow(QMainWindow):
             bigshifts=self.spin_bigshifts.value(),
             # 0 值（"默认（模型配置）"）→ None：让引擎回落模型自带配置
             batch_size=self.spin_batch.value() or None,
-            # 质量档总是明确的 1/2/4，不再把 0 当成「跟模型配置」
-            num_overlap=quality_overlap(str(quality_name)),
             tta=self.check_tta.isChecked(),
         )
         # 预检在 worker.run() 里、加载模型之前。这里先把整表交出去。
         self._sep_paths = list(self._paths)
         self._ok_paths = list(self._sep_paths)
         self._precheck_aborted = False
-        self._worker = SeparationWorker(list(self._sep_paths), out_dir, params)
+        self._worker = SeparationWorker(
+            list(self._sep_paths), out_dir, params, lang=self._lang,
+        )
         # 上一轮若没走到完成槽，这里仍占着事件循环；先退出再换指针，避免变成孤儿。
         self._release_thread(self._thread)
         self._thread = QThread(self)
@@ -1141,13 +2844,23 @@ class MainWindow(QMainWindow):
         self._thread.finished.connect(self._worker.deleteLater)
 
         self._out_dir = out_dir
-        self._t_start = time.time()
-        self._t_file = time.time()
+        self._rejected_paths.clear()
+        self._t_job = time.monotonic()
+        self._t_file = self._t_job
         self._file_times: list[float] = []
         self._failed_names: list[str] = []
+        self._job_mode = "sep"
+        self._job_state = {}
+        self._cancelling = False
+        self._taskbar.clear(self._hwnd())
+        for i in range(self.list_files.count()):
+            item = self.list_files.item(i)
+            if item is not None:
+                item.setData(_ROLE_OUTPUT, None)
         self._set_busy(True)
-        self.progress.bar.setValue(0)
-        self.label_status.setText("准备中…")
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.label_status.setText(self._tr("status.preparing"))
         self._thread.start()
 
     def _mix_start_clicked(self) -> None:
@@ -1156,12 +2869,11 @@ class MainWindow(QMainWindow):
         if not self._mix_pairs:
             if self._mix_files:
                 QMessageBox.information(
-                    self, "没有可配对的音轨",
-                    "列表中没有成对的人声＋伴奏。\n"
-                    "文件名以 -vocals 与 -instrumental（或 -inst）结尾时会自动配对。")
+                    self, self._tr("msg.mix_no_pairs_title"),
+                    self._tr("msg.mix_no_pairs_body"))
             else:
                 QMessageBox.information(
-                    self, "提示", "请先添加人声与伴奏文件，或选择文件夹自动配对。")
+                    self, self._tr("msg.info_title"), self._tr("msg.mix_no_files_body"))
             return
         out_dir = self.mix_edit_out.text().strip() or str(Path.cwd() / "output")
         out_dir = str(Path(out_dir).resolve())
@@ -1176,7 +2888,9 @@ class MainWindow(QMainWindow):
         )
         self._mix_queue = list(self._mix_pairs)
         self._mix_worker = CombineWorker(
-            [(p.vocals, p.instrumental) for p in self._mix_queue], out_dir, params)
+            [(p.vocals, p.instrumental) for p in self._mix_queue],
+            out_dir, params, lang=self._lang,
+        )
         self._release_thread(self._mix_thread)
         self._mix_thread = QThread(self)
         self._mix_worker.moveToThread(self._mix_thread)
@@ -1189,43 +2903,156 @@ class MainWindow(QMainWindow):
         self._mix_thread.finished.connect(self._mix_worker.deleteLater)
 
         self._mix_out_dir = out_dir
-        self._mix_t_file = time.time()
+        self._t_job = time.monotonic()
+        self._mix_t_file = self._t_job
         self._mix_file_times = []
         self._mix_failed_names = []
+        self._job_mode = "mix"
+        self._job_state = {}
+        self._cancelling = False
+        self._taskbar.clear(self._hwnd())
+        queued_icon, _ = _hourglass_icons()
         for idx in range(len(self._mix_queue)):
-            self._set_mix_item_state(idx, _PREFIX_PENDING)
+            item = self._set_mix_item_state(idx, "", icon=queued_icon)
+            if item is not None:
+                item.setData(_ROLE_OUTPUT, None)
+        self._set_active_item(self.mix_list.item(0) if self._mix_queue else None)
         self._set_busy(True)
-        self.progress.bar.setValue(0)
-        self.label_status.setText("准备中…")
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.label_status.setText(self._tr("status.preparing"))
         self._mix_thread.start()
 
     def _cancel_clicked(self) -> None:
-        if self.combo_mode.currentIndex() == MODE_COMBINE:
+        self._cancelling = True
+        if self._job_mode == "mix":
             if self._mix_worker is not None:
                 self._mix_worker.cancel()
         elif self._worker is not None:
             self._worker.cancel()
-        self.btn_cancel.setEnabled(False)
-        self.label_status.setText("正在取消…")
+        self._sync_action_state()
+        self.label_status.setText(self._tr("status.cancelling"))
+
+    @staticmethod
+    def _short_name(name: str, limit: int = 28) -> str:
+        if len(name) <= limit:
+            return name
+        stem, dot, ext = name.rpartition(".")
+        if dot and len(ext) <= 6:
+            keep = max(6, limit - len(ext) - 2)
+            return f"{stem[:keep]}…{dot}{ext}"
+        return name[: limit - 1] + "…"
+
+    def _refresh_job_status(self) -> None:
+        """按当前进度快照 + 实时秒级计时刷新底部工作条文案。"""
+        if not self._busy or self._cancelling or not self._job_state:
+            return
+        now = time.monotonic()
+        elapsed_txt = format_duration(now - self._t_job, self._lang)
+        phase = str(self._job_state.get("phase", ""))
+        if phase == "load":
+            model_txt = str(self._job_state.get("model", ""))
+            self.label_status.setText(
+                self._tr("progress.loading", model=model_txt, elapsed=elapsed_txt)
+            )
+            return
+
+        file_idx = int(self._job_state.get("file_idx", 0))
+        file_total = max(1, int(self._job_state.get("file_total", 1)))
+        file_pct = int(self._job_state.get("file_pct", 0))
+        cur_name = self._short_name(str(self._job_state.get("name", "")))
+        eta_anchor = self._job_state.get("eta_anchor")
+        eta_anchor_t = self._job_state.get("eta_anchor_t")
+        if eta_anchor is not None and eta_anchor_t is not None:
+            eta_now = max(0.0, float(eta_anchor) - (now - float(eta_anchor_t)))
+            eta_txt = format_duration(eta_now, self._lang)
+        else:
+            eta_txt = self._tr("progress.eta_calc")
+        key = "progress.mix" if self._job_mode == "mix" else "progress.sep"
+        self.label_status.setText(
+            self._tr(
+                key,
+                idx=file_idx + 1,
+                total=file_total,
+                name=cur_name,
+                phase=phase_label(phase, self._lang),
+                pct=file_pct,
+                elapsed=elapsed_txt,
+                eta=eta_txt,
+            )
+        )
+
+    def _hwnd(self) -> int:
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return 0
+        try:
+            return int(self.winId())
+        except Exception:
+            return 0
 
     def _on_progress(self, phase, done, total, file_idx, file_total, file_pct) -> None:
+        now = time.monotonic()
+        if phase == "load":
+            self.progress.setRange(0, 0)
+            self._taskbar.set_indeterminate(self._hwnd())
+            model_key = str(self.combo_model.currentData() or "")
+            if is_custom_model(model_key):
+                entry = get_custom_model(model_key)
+                m_label = entry["display_name"] if entry else model_key
+            else:
+                m_label = model_label(model_key, self._lang)
+            self._job_state = {
+                "phase": "load",
+                "model": m_label,
+                "file_idx": 0,
+                "file_total": max(1, file_total),
+                "file_pct": 0,
+            }
+            self._refresh_job_status()
+            return
+
+        if self.progress.maximum() == 0:
+            self.progress.setRange(0, 100)
+        if self._job_state.get("started_file_idx") != file_idx:
+            self._t_file = now
+            if 0 <= file_idx < len(self._ok_paths):
+                self._set_active_item(self._find_sep_item(self._ok_paths[file_idx]))
         global_pct = int((file_idx + file_pct / 100.0) / max(1, file_total) * 100)
-        self.progress.bar.setValue(global_pct)
-        eta = estimate_eta(self._file_times, file_idx, file_total, file_pct / 100.0)
-        eta_txt = self._fmt_eta(eta) if eta is not None else "计算中…"
-        self.label_status.setText(
-            f"处理中 {file_idx + 1}/{file_total} · {PHASE_CN.get(phase, phase)}"
-            f" {file_pct}% · 预计剩余 {eta_txt}"
+        self.progress.setValue(global_pct)
+        self._taskbar.set_progress(self._hwnd(), global_pct, 100)
+        eta = estimate_eta(
+            self._file_times, file_idx, file_total, file_pct / 100.0,
+            file_elapsed=max(0.0, now - self._t_file),
         )
+        cur_name = (
+            self._ok_paths[file_idx].name
+            if 0 <= file_idx < len(self._ok_paths)
+            else ""
+        )
+        self._job_state = {
+            "phase": phase,
+            "file_idx": file_idx,
+            "file_total": file_total,
+            "file_pct": file_pct,
+            "name": cur_name,
+            "started_file_idx": file_idx,
+            "eta_anchor": eta,
+            "eta_anchor_t": now if eta is not None else None,
+        }
+        self._refresh_job_status()
 
     def _on_file_rejected(self, file_idx: int) -> None:
         """预检未过：标「格式不支持」，这一项不进分离队列。"""
         if not (0 <= file_idx < len(self._sep_paths)):
             return
-        self._set_item_state(self._sep_paths[file_idx], _PREFIX_BAD, "（格式不支持）")
+        path = self._sep_paths[file_idx]
+        self._rejected_paths.add(path)
+        self._set_item_state(path, _PREFIX_BAD, self._tr("item.unsupported"))
 
     def _on_precheck_ready(self, ok_indices) -> None:
         """预检结束。合格项才标成待处理；一个都没有就不该再加载模型。"""
+        if self._closing:
+            return
         try:
             indices = [int(i) for i in ok_indices]
         except TypeError:
@@ -1233,41 +3060,51 @@ class MainWindow(QMainWindow):
         ok_set = set(indices)
         bad = [p for i, p in enumerate(self._sep_paths) if i not in ok_set]
         for p in bad:
-            self._set_item_state(p, _PREFIX_BAD, "（格式不支持）")
+            self._rejected_paths.add(p)
+            self._set_item_state(p, _PREFIX_BAD, self._tr("item.unsupported"))
         if bad:
-            names = "、".join(p.name for p in bad[:5]) + ("…" if len(bad) > 5 else "")
+            sep = self._tr("list.sep")
+            names = sep.join(p.name for p in bad[:5]) + ("…" if len(bad) > 5 else "")
             self.label_status.setText(
-                f"{len(bad)} 个文件无法识别为音频，已跳过：" + names)
+                self._tr("status.precheck_skipped", count=len(bad), names=names)
+            )
             _log().warning("%d 个文件预检失败（非音频或已损坏）: %s", len(bad), names)
         self._ok_paths = [
             self._sep_paths[i] for i in indices if 0 <= i < len(self._sep_paths)]
+        queued_icon, _ = _hourglass_icons()
         for p in self._ok_paths:
-            self._set_item_state(p, _PREFIX_PENDING)
-        if indices:
+            self._set_item_state(p, "", icon=queued_icon)
+        if self._ok_paths:
+            self._set_active_item(self._find_sep_item(self._ok_paths[0]))
             return
         # 必须先于弹窗置位：warning 的嵌套事件循环会把紧随其后的 all_finished 抽走
         self._precheck_aborted = True
         QMessageBox.warning(
-            self, "没有可处理的文件",
-            "所选文件都无法识别为音频格式，请检查文件是否损坏。" + log_hint())
+            self, self._tr("msg.precheck_none_title"),
+            self._tr("msg.precheck_none_body") + log_hint(self._lang))
 
     def _on_file_done(self, file_idx, written) -> None:
-        self._file_times.append(time.time() - self._t_file)
-        self._t_file = time.time()
+        now = time.monotonic()
+        self._file_times.append(max(0.1, now - self._t_file))
+        self._t_file = now
         if 0 <= file_idx < len(self._ok_paths):
-            self._set_item_state(self._ok_paths[file_idx], _PREFIX_OK)
+            item = self._set_item_state(self._ok_paths[file_idx], _PREFIX_OK)
+            if item is not None and written:
+                item.setData(_ROLE_OUTPUT, str(written[0]))
 
     def _on_file_failed(self, file_idx, error) -> None:
         # 先判范围再索引（与 _on_file_done 一致）：槽函数里抛 IndexError 会直接冒到
         # Qt 事件循环，用户看到的是崩溃而不是"某个文件失败"
         path = self._ok_paths[file_idx] if 0 <= file_idx < len(self._ok_paths) else None
-        name = path.name if path is not None else f"未知文件（队列索引 {file_idx}）"
+        name = path.name if path is not None else self._tr("item.unknown_file", idx=file_idx)
         self._failed_names.append(name)
         if path is not None:
             self._set_item_state(path, _PREFIX_BAD)
         # 状态栏只显示 80 字摘要，完整错误（含引擎原始异常）进日志才有得查
         _log().warning("分离失败 %s: %s", name, error)
-        self.label_status.setText(f"{name} 处理失败，已跳过（{error[:80]}）")
+        self.label_status.setText(
+            self._tr("status.sep_failed", name=name, err=error[:80])
+        )
 
     @staticmethod
     def _is_thread_running(thread) -> bool:
@@ -1285,7 +3122,7 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             return False
 
-    def _release_thread(self, thread) -> None:
+    def _release_thread(self, thread, timeout: int = 5000) -> None:
         """让仍停在 exec() 的任务线程退出。未启动或已销毁则不动。
 
         started 接到 worker.run：run() 返回后线程还在事件循环里，
@@ -1293,108 +3130,166 @@ class MainWindow(QMainWindow):
         """
         if self._is_thread_running(thread):
             thread.quit()
-            thread.wait(5000)
+            thread.wait(timeout)
 
     def _on_all_finished(self, ok, failed, cancelled) -> None:
         self._release_thread(self._thread)
+        if self._closing:
+            return
+        self._clear_pending_icons("sep")
         self._set_busy(False)
         if self._precheck_aborted and not cancelled:
             # 全部预检失败：弹窗和状态栏已在 _on_precheck_ready 里处理，不再套完成框
             self._precheck_aborted = False
             return
-        msg = summary_text(ok, self._failed_names)
+        if failed and not cancelled:
+            self._taskbar.set_error(self._hwnd())
+        else:
+            self._taskbar.clear(self._hwnd())
+        msg = summary_text(ok, self._failed_names, lang=self._lang)
         if cancelled:
-            msg = f"已取消。{msg}"
+            msg = self._tr("msg.cancelled_prefix", msg=msg)
         if failed:
             # 报错弹窗带上日志路径：非专业用户报障时可以直接把文件发过来
-            msg += log_hint()
+            msg += log_hint(self._lang)
+        title = self._tr("msg.sep_done_title" if not cancelled else "msg.cancelled_title")
+        if not cancelled:
+            self._notify_completion(
+                title, summary_text(ok, self._failed_names, lang=self._lang), self._out_dir
+            )
         box = QMessageBox(self)
-        box.setWindowTitle("分离完成" if not cancelled else "已取消")
+        box.setWindowTitle(title)
         box.setText(msg)
         box.setIcon(QMessageBox.Information if not failed else QMessageBox.Warning)
-        btn_open = box.addButton("打开输出文件夹", QMessageBox.ActionRole)
-        box.addButton(QMessageBox.Ok)
+        btn_open = box.addButton(self._tr("msg.btn_open_out"), QMessageBox.ActionRole)
+        box.addButton(self._tr("msg.btn_ok"), QMessageBox.AcceptRole)
         box.exec()
         if box.clickedButton() is btn_open:
             QDesktopServices.openUrl(QUrl.fromLocalFile(self._out_dir))
-        self.label_status.setText("就绪。")
+        self.label_status.setText(self._tr("status.ready"))
 
     # ---------- 合成任务的进度 / 完成槽 ----------
 
     def _on_mix_progress(self, phase, done, total, file_idx, file_total, file_pct) -> None:
+        now = time.monotonic()
+        if self.progress.maximum() == 0:
+            self.progress.setRange(0, 100)
+        if self._job_state.get("started_file_idx") != file_idx:
+            self._mix_t_file = now
+            if 0 <= file_idx < self.mix_list.count():
+                self._set_active_item(self.mix_list.item(file_idx))
         global_pct = int((file_idx + file_pct / 100.0) / max(1, file_total) * 100)
-        self.progress.bar.setValue(global_pct)
-        eta = estimate_eta(self._mix_file_times, file_idx, file_total, file_pct / 100.0)
-        eta_txt = self._fmt_eta(eta) if eta is not None else "计算中…"
-        self.label_status.setText(
-            f"合成中 {file_idx + 1}/{file_total} · {PHASE_CN.get(phase, phase)}"
-            f" {file_pct}% · 预计剩余 {eta_txt}"
+        self.progress.setValue(global_pct)
+        self._taskbar.set_progress(self._hwnd(), global_pct, 100)
+        eta = estimate_eta(
+            self._mix_file_times, file_idx, file_total, file_pct / 100.0,
+            file_elapsed=max(0.0, now - self._mix_t_file),
         )
+        cur_name = (
+            self._mix_queue[file_idx].vocals.stem
+            if 0 <= file_idx < len(self._mix_queue)
+            else ""
+        )
+        self._job_state = {
+            "phase": phase,
+            "file_idx": file_idx,
+            "file_total": file_total,
+            "file_pct": file_pct,
+            "name": cur_name,
+            "started_file_idx": file_idx,
+            "eta_anchor": eta,
+            "eta_anchor_t": now if eta is not None else None,
+        }
+        self._refresh_job_status()
 
     def _on_mix_file_done(self, file_idx, written) -> None:
-        self._mix_file_times.append(time.time() - self._mix_t_file)
-        self._mix_t_file = time.time()
-        self._set_mix_item_state(file_idx, _PREFIX_OK)
+        now = time.monotonic()
+        self._mix_file_times.append(max(0.1, now - self._mix_t_file))
+        self._mix_t_file = now
+        item = self._set_mix_item_state(file_idx, _PREFIX_OK)
+        if item is not None and written:
+            item.setData(_ROLE_OUTPUT, str(written[0]))
 
     def _on_mix_file_failed(self, file_idx, error) -> None:
         name = (self._mix_queue[file_idx].vocals.name
                 if 0 <= file_idx < len(self._mix_queue)
-                else f"未知音轨（队列索引 {file_idx}）")
+                else self._tr("item.unknown_stem", idx=file_idx))
         self._mix_failed_names.append(name)
         self._set_mix_item_state(file_idx, _PREFIX_BAD)
         _log().warning("合成失败 %s: %s", name, error)
-        self.label_status.setText(f"{name} 合成失败，已跳过（{error[:80]}）")
+        self.label_status.setText(
+            self._tr("status.mix_failed", name=name, err=error[:80])
+        )
 
     def _on_mix_finished(self, ok, failed, cancelled) -> None:
         self._release_thread(self._mix_thread)
+        if self._closing:
+            return
+        self._clear_pending_icons("mix")
         self._set_busy(False)
-        msg = summary_text(ok, self._mix_failed_names)
+        if failed and not cancelled:
+            self._taskbar.set_error(self._hwnd())
+        else:
+            self._taskbar.clear(self._hwnd())
+        msg = summary_text(ok, self._mix_failed_names, lang=self._lang)
         if cancelled:
-            msg = f"已取消。{msg}"
+            msg = self._tr("msg.cancelled_prefix", msg=msg)
         if failed:
-            msg += log_hint()
+            msg += log_hint(self._lang)
+        title = self._tr("msg.mix_done_title" if not cancelled else "msg.cancelled_title")
+        if not cancelled:
+            self._notify_completion(
+                title, summary_text(ok, self._mix_failed_names, lang=self._lang), self._mix_out_dir
+            )
         box = QMessageBox(self)
-        box.setWindowTitle("合成完成" if not cancelled else "已取消")
+        box.setWindowTitle(title)
         box.setText(msg)
         box.setIcon(QMessageBox.Information if not failed else QMessageBox.Warning)
-        btn_open = box.addButton("打开输出文件夹", QMessageBox.ActionRole)
-        box.addButton(QMessageBox.Ok)
+        btn_open = box.addButton(self._tr("msg.btn_open_out"), QMessageBox.ActionRole)
+        box.addButton(self._tr("msg.btn_ok"), QMessageBox.AcceptRole)
         box.exec()
         if box.clickedButton() is btn_open:
             QDesktopServices.openUrl(QUrl.fromLocalFile(self._mix_out_dir))
-        self.label_status.setText("就绪。")
-
-    @staticmethod
-    def _fmt_eta(seconds: float) -> str:
-        m, s = divmod(int(seconds), 60)
-        return f"{m} 分 {s} 秒" if m else f"{s} 秒"
+        self.label_status.setText(self._tr("status.ready"))
 
     def _cuda_button_allowed(self) -> bool:
-        """与 _refresh_engine_status 一致：已安装或不支持时按钮不可点。"""
-        return (not cuda_torch_installed()) and cuda_engine_supported()
+        """与 _refresh_engine_status 一致：待重启卸载或不支持且未装时不可点。"""
+        if cuda_uninstall_pending():
+            return False
+        return cuda_torch_installed() or cuda_engine_supported()
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
-        self.setAcceptDrops(not busy)
-        for w in (self.btn_add_files, self.btn_add_folder, self.btn_remove, self.btn_clear,
+        self.progress.setVisible(busy)
+        for w in (self.drop_hint, self.mix_drop_hint,
+                  self.btn_add_files, self.btn_add_folder, self.btn_remove, self.btn_clear,
                   self.combo_model, self.combo_device, self.combo_format, self.combo_pcm,
-                  self.spin_bigshifts, self.spin_batch, self.combo_quality, self.check_tta,
+                  self.spin_bigshifts, self.spin_batch, self.check_tta,
                   self.edit_out, self.btn_out,
-                  # 合成页与功能切换同样锁住，防止任务中切换导致按钮语义错位
-                  self.combo_mode,
+                  # 任务期间允许自由切换顶部页面浏览，但锁住表单/队列/语言防并发冲突
+                  self.combo_lang,
                   self.mix_btn_add_files, self.mix_btn_add_folder, self.mix_btn_remove,
                   self.mix_btn_clear, self.mix_combo_format, self.mix_combo_pcm,
-                  self.spin_vocal_gain, self.spin_inst_gain, self.check_normalize,
+                  self.spin_vocal_gain, self.spin_inst_gain, *self.gain_sliders,
+                  self.check_normalize,
                   self.mix_edit_out, self.mix_btn_out):
             w.setEnabled(not busy)
-        self.btn_download.setEnabled(not busy)
-        # 结束忙碌时不能无脑 setEnabled(True)：未安装 / 不支持时 CUDA 按钮仍应是灰的。
-        self.btn_cuda.setEnabled(False if busy else self._cuda_button_allowed())
-        self.btn_start.setEnabled(not busy)
-        self.btn_cancel.setEnabled(busy)
         self.progress.setEnabled(busy)
         self.list_files.setEnabled(not busy)
         self.mix_list.setEnabled(not busy)
+        if busy:
+            self._tick_timer.start()
+            self._anim_timer.start()
+        else:
+            self._tick_timer.stop()
+            self._anim_timer.stop()
+            self._active_item = None
+            self._job_mode = ""
+            self._job_state = {}
+            self._cancelling = False
+            self.progress.setRange(0, 100)
+            self._sync_pcm_enabled()
+        self._sync_action_state()
 
     # ---------- 查看日志 ----------
 
@@ -1415,9 +3310,8 @@ class MainWindow(QMainWindow):
         if opened:
             return
         QMessageBox.information(
-            self, "打不开日志文件夹",
-            "暂时打不开日志所在的文件夹（可能是安装目录不能写入）。"
-            "如果问题一直出现，把这段提示截图发给支持的人就行。")
+            self, self._tr("msg.log_open_fail_title"),
+            self._tr("msg.log_open_fail_body"))
 
     # ---------- 最小化到托盘 ----------
 
@@ -1427,18 +3321,37 @@ class MainWindow(QMainWindow):
             self.check_minimize_tray.setEnabled(False)
             return
         tray = QSystemTrayIcon(QIcon(str(_ICON)), self)
-        tray.setToolTip("uvr-lite 正在后台运行")
+        tray.setToolTip(self._tr("tray.tooltip"))
         # setContextMenu 不接管所有权，菜单必须挂住，否则右键是空的
         menu = QMenu(self)
-        act_show = menu.addAction("显示主窗口")
-        act_quit = menu.addAction("退出")
+        act_show = menu.addAction(self._tr("tray.show"))
+        act_quit = menu.addAction(self._tr("tray.quit"))
         act_show.triggered.connect(self._restore_from_tray)
         # 窗口已经隐藏，关掉它不是最后一个可见窗口，quitOnLastWindowClosed 不会结束事件循环。
         act_quit.triggered.connect(self._quit_from_tray)
         tray.setContextMenu(menu)
         tray.activated.connect(self._on_tray_activated)
+        tray.messageClicked.connect(self._on_tray_message_clicked)
         self._tray = tray
         self._tray_menu = menu
+        self._tray_act_show = act_show
+        self._tray_act_quit = act_quit
+
+    def _notify_completion(self, title: str, msg: str, out_dir: str) -> None:
+        """后台/托盘/未聚焦状态完成任务时推送系统托盘气泡通知。"""
+        if self._tray is None or not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        if self.isVisible() and self.isActiveWindow():
+            return
+        self._last_notify_out_dir = out_dir
+        if not self._tray.isVisible():
+            self._tray.show()
+        self._tray.showMessage(title, msg, QSystemTrayIcon.MessageIcon.Information, 5000)
+
+    def _on_tray_message_clicked(self) -> None:
+        self._restore_from_tray()
+        if self._last_notify_out_dir and Path(self._last_notify_out_dir).is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self._last_notify_out_dir))
 
     def _on_tray_activated(self, reason) -> None:
         # Windows 左键是 Trigger，双击才是 DoubleClick。两种都回到主窗口。
@@ -1481,6 +3394,12 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            if not self._busy:
+                self._taskbar.clear(self._hwnd())
+            if self._tray is not None and self._tray.isVisible() and self.isVisible():
+                self._tray.hide()
+            return
         if event.type() != QEvent.Type.WindowStateChange:
             return
         if not (self.isMinimized() and self._should_minimize_to_tray()):
@@ -1527,10 +3446,35 @@ class MainWindow(QMainWindow):
             connect(self._on_task_thread_finished)
 
     def _any_task_thread_running(self) -> bool:
-        for attr in ("_thread", "_mix_thread", "_dl_thread", "_cuda_thread"):
+        for attr in (
+            "_thread",
+            "_mix_thread",
+            "_dl_thread",
+            "_cuda_thread",
+            "_upd_dl_thread",
+        ):
             if self._is_thread_running(getattr(self, attr, None)):
                 return True
         return False
+
+    def _detach_silent_update_check(self) -> None:
+        """关窗时不让静默 GitHub 检查卡住退出：取消关联并托管到线程自然结束。"""
+        thread = getattr(self, "_upd_check_thread", None)
+        if not self._is_thread_running(thread):
+            return
+        thread.quit()
+        if thread.wait(100):
+            return
+        thread.setParent(None)
+        _DETACHED_THREADS.append(thread)
+
+        def _cleanup(t=thread):
+            if t in _DETACHED_THREADS:
+                _DETACHED_THREADS.remove(t)
+
+        thread.finished.connect(_cleanup)
+        self._upd_check_thread = None
+        self._upd_check_worker = None
 
     def _on_task_thread_finished(self) -> None:
         """线程真正结束：若关窗还挂着，再 close 一次。同步重入交给定时器。"""
@@ -1551,9 +3495,15 @@ class MainWindow(QMainWindow):
             return
         self._close_guard = True
         try:
+            self._closing = True
+            self._tick_timer.stop()
+            self._anim_timer.stop()
+            self._active_item = None
+            self._taskbar.clear(self._hwnd())
             if self._tray is not None:
                 self._tray.hide()
             self._save_settings()
+            self._detach_silent_update_check()
             # 统一走 _is_thread_running：任务跑完后 QThread 已被 deleteLater 回收，
             # 裸调 isRunning() 抛的 RuntimeError 会逃出 closeEvent，后面几个线程就
             # 不再 cancel+wait（运行中的 QThread 带活销毁 → 进程 abort）。
@@ -1562,6 +3512,11 @@ class MainWindow(QMainWindow):
                 (getattr(self, "_mix_worker", None), getattr(self, "_mix_thread", None), 5000),
                 (getattr(self, "_dl_worker", None), getattr(self, "_dl_thread", None), 3000),
                 (getattr(self, "_cuda_worker", None), getattr(self, "_cuda_thread", None), 3000),
+                (
+                    getattr(self, "_upd_dl_worker", None),
+                    getattr(self, "_upd_dl_thread", None),
+                    3000,
+                ),
             )
             pending = False
             for worker, thread, timeout in jobs:
@@ -1569,32 +3524,24 @@ class MainWindow(QMainWindow):
                     pending = True
             if pending:
                 self._close_after_stop = True
-                self.label_status.setText("正在停止，请稍候…")
+                self._cancelling = True
+                self.btn_cancel.setEnabled(False)
+                self.label_status.setText(self._tr("status.stopping"))
                 if not self.isVisible():
-                    self.show()
+                    self._restore_from_tray()
                 event.ignore()
                 return
             self._close_after_stop = False
+            self._taskbar.release()
             super().closeEvent(event)
         finally:
             self._close_guard = False
 
 
-class QProgressBarWrap(QWidget):
-    """整体进度条容器：对外暴露 .bar，由分离任务的进度信号驱动。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        from PySide6.QtWidgets import QProgressBar
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.bar = QProgressBar(self)
-        lay.addWidget(self.bar)
-        self.setEnabled(False)
-
-
-def run() -> int:
+def run(
+    cli_paths: list[str] | None = None,
+    bind_activate: Callable[[Callable[[list[str]], None]], None] | None = None,
+) -> int:
     # 安装场景：--model-dir 指向安装目录下的 models（环境变量让 uvr_lite.download 复用）
     if "--model-dir" in sys.argv:
         idx = sys.argv.index("--model-dir")
@@ -1609,7 +3556,12 @@ def run() -> int:
     app.setApplicationName("uvr-lite")
     app.setWindowIcon(QIcon(str(_ICON)))
     win = MainWindow()
-    apply_theme(app, win)
+    apply_theme(app, win, lang=win._lang)
+    if bind_activate is not None:
+        bind_activate(win.activate_requested.emit)
+    initial_paths = cli_paths if cli_paths is not None else extract_cli_paths(sys.argv[1:])
+    if initial_paths:
+        win.intake_external_paths(initial_paths)
     win.show()
     return app.exec()
 

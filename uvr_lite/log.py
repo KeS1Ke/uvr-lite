@@ -14,6 +14,7 @@
 import contextlib
 import logging
 import sys
+import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -28,6 +29,9 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
 # logger 名 → 已挂上的日志文件（幂等标记）。"" 表示当前不可用，已降级。
 _READY: dict[str, str] = {}
+# 目标日志文件 → 共享的单个 RotatingFileHandler（Windows 下多句柄会导致回滚 rename 失败）。
+_HANDLERS: dict[str, RotatingFileHandler] = {}
+_LOCK = threading.Lock()
 _degraded_warned = False
 
 
@@ -60,35 +64,40 @@ def ensure_log_dir() -> Path | None:
 
 
 def get_logger(name: str = LOG_NAME) -> logging.Logger:
-    """取已接好文件 handler 的 logger；重复调用不重复挂 handler。
+    """取已接好共享文件 handler 的 logger；重复调用不重复挂 handler。
 
-    幂等按「logger 名 + 目标文件」判定：测试/安装切换根目录时能自动重挂，
-    同一目标下重复调用则直接返回（否则同一条日志会被写 N 遍）。
+    幂等按「logger 名 + 目标文件」判定：同一目标文件全进程共享单个
+    RotatingFileHandler（避免 Windows 下多句柄同时打开同一文件导致日志回滚
+    `os.rename` 触发 WinError 32），切换根目录时能自动重挂。
     """
     logger = logging.getLogger(name)
     target = _target_path()
-    if not target:
-        _degrade(logger)
-        _READY[name] = ""
-        return logger
-    if _READY.get(name) == target and logger.handlers:
-        return logger
+    with _LOCK:
+        if not target:
+            _degrade(logger)
+            _READY[name] = ""
+            return logger
+        if _READY.get(name) == target and logger.handlers:
+            return logger
 
-    _reset_handlers(logger)
-    logger.setLevel(logging.WARNING)  # 文件级过滤：DEBUG/INFO 不入文件
-    logger.propagate = False          # 不冒泡到 root：避免被别人接的 handler 重复打一遍
-    try:
-        if ensure_log_dir() is None:
-            raise OSError("日志目录不可用")
-        handler = RotatingFileHandler(target, maxBytes=MAX_BYTES,
-                                      backupCount=BACKUP_COUNT, encoding="utf-8")
-        handler.setFormatter(logging.Formatter(LOG_FORMAT))
-        logger.addHandler(handler)
-    except OSError as e:
-        _degrade(logger, e)
-        target = ""
-    _READY[name] = target
-    return logger
+        _reset_handlers(logger)
+        logger.setLevel(logging.WARNING)  # 文件级过滤：DEBUG/INFO 不入文件
+        logger.propagate = False          # 不冒泡到 root：避免被别人接的 handler 重复打一遍
+        try:
+            handler = _HANDLERS.get(target)
+            if handler is None:
+                if ensure_log_dir() is None:
+                    raise OSError("日志目录不可用")
+                handler = RotatingFileHandler(target, maxBytes=MAX_BYTES,
+                                              backupCount=BACKUP_COUNT, encoding="utf-8")
+                handler.setFormatter(logging.Formatter(LOG_FORMAT))
+                _HANDLERS[target] = handler
+            logger.addHandler(handler)
+        except OSError as e:
+            _degrade(logger, e)
+            target = ""
+        _READY[name] = target
+        return logger
 
 
 def log_exception(context: str, exc_info=None) -> None:
@@ -108,13 +117,22 @@ def log_exception(context: str, exc_info=None) -> None:
     logger.exception(context, exc_info=info)
 
 
-def log_hint() -> str:
-    """给用户的中文提示后缀（含日志路径），日志不可用时为空串。"""
+def log_hint(lang: str = "zh") -> str:
+    """给用户的提示后缀（含日志路径），日志不可用或已降级时为空串。"""
+    with _LOCK:
+        if _READY.get(LOG_NAME) == "":
+            return ""
+        not_init = LOG_NAME not in _READY
+    if not_init and ensure_log_dir() is None:
+        return ""
     try:
-        return f"\n\n详细信息已写入日志：{log_path()}"
+        path = log_path()
     except Exception:
         # repo_root() 在异常目录布局下会抛 RuntimeError：提示文案不该成为崩溃点
         return ""
+    if lang == "en":
+        return f"\n\nDetails written to log: {path}"
+    return f"\n\n详细信息已写入日志：{path}"
 
 
 # ---------- 内部实现 ----------
@@ -128,11 +146,13 @@ def _target_path() -> str:
 
 
 def _reset_handlers(logger: logging.Logger) -> None:
+    shared = set(_HANDLERS.values())
     for h in list(logger.handlers):
         logger.removeHandler(h)
-        # 释放日志文件句柄（Windows 不关会锁住目录，卸载时删不掉）
-        with contextlib.suppress(Exception):
-            h.close()
+        # 共享 handler 仍可能被其它 logger 持有，仅关闭非共享 handler
+        if h not in shared:
+            with contextlib.suppress(Exception):
+                h.close()
 
 
 def _degrade(logger: logging.Logger, reason: Exception | None = None) -> None:
