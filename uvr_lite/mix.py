@@ -11,36 +11,55 @@ phase 为 "decode" / "mix" / "write"；返回 False 时抛 CancelledError，并�
 
 import os
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+import soxr
 
-from .audio_io import load_audio, resample_audio
+from .audio_io import _audioread_or_explain
 from .errors import CancelledError
-from .output_policy import output_format
+from .native import directory_names, mix_block, normalization
+from .output_policy import resolve_output
 from .stems import split_stem
 
-
-def _fit_channels(data: np.ndarray, channels: int) -> np.ndarray:
-    """单声道复制成目标声道数；已是目标声道数原样返回。"""
-    if data.shape[0] == channels:
-        return data
-    if data.shape[0] == 1:
-        return np.repeat(data, channels, axis=0)
-    return data
+BLOCK = 65536
 
 
-def _fit_length(data: np.ndarray, frames: int) -> np.ndarray:
-    """不足补零、超出截断（t=0 对齐）。"""
-    cur = data.shape[1]
-    if cur == frames:
-        return data
-    if cur < frames:
-        pad = np.zeros((data.shape[0], frames - cur), dtype=data.dtype)
-        return np.concatenate([data, pad], axis=1)
-    return data[:, :frames]
+def _open(stack, path):
+    try:
+        f = stack.enter_context(sf.SoundFile(path))
+    except sf.LibsndfileError as sf_err:
+        # Preserve audioread support for codecs outside libsndfile (e.g. M4A).
+        data, rate = _audioread_or_explain(path, sf_err)
+        return data, rate
+    return f, f.samplerate
+
+
+def _blocks(src, rate, target):
+    if isinstance(src, np.ndarray):
+        channels = src.shape[1]
+        chunks = (src[i:i + BLOCK] for i in range(0, len(src), BLOCK))
+    else:
+        src.seek(0)
+        channels = src.channels
+        chunks = src.blocks(blocksize=BLOCK, dtype="float32", always_2d=True)
+    if rate == target:
+        yield from chunks
+        return
+    stream = soxr.ResampleStream(rate, target, channels, quality="HQ")
+    empty = np.empty((0, channels), np.float32)
+    pending = empty
+    for chunk in chunks:
+        data = np.concatenate((pending, stream.resample_chunk(chunk)))
+        stop = len(data) // BLOCK * BLOCK
+        for i in range(0, stop, BLOCK):
+            yield data[i:i + BLOCK]
+        pending = data[stop:]
+    tail = np.concatenate((pending, stream.resample_chunk(empty, last=True)))
+    for i in range(0, len(tail), BLOCK):
+        yield tail[i:i + BLOCK]
 
 
 def _output_stem(vocals: Path, out_name: str | None) -> str:
@@ -58,12 +77,8 @@ def _mix_output_path(out_dir: Path, stem: str, codec: str) -> Path:
 
     用 Path.exists()：Windows 上 Song-mix 与 song-mix 是同一个文件，也会让开。
     """
-    candidate = out_dir / f"{stem}-mix.{codec}"
-    n = 2
-    while candidate.exists():
-        candidate = out_dir / f"{stem}-mix-{n}.{codec}"
-        n += 1
-    return candidate
+    name, = directory_names(out_dir, stem, codec)
+    return out_dir / name
 
 
 def _unlink_quiet(path: Path) -> None:
@@ -110,69 +125,67 @@ def combine(
               f"人声 {vocal_gain:g} / 伴奏 {inst_gain:g}")
 
     _cb("decode", 0, 2)
-    voc, sr_v = load_audio(vocals)
-    _cb("decode", 1, 2)
-    inst, sr_i = load_audio(instrumental)
-    target_sr = max(sr_v, sr_i)
-    if sr_v != target_sr:
-        voc = resample_audio(voc, sr_v, target_sr)
-    if sr_i != target_sr:
-        inst = resample_audio(inst, sr_i, target_sr)
-    _cb("decode", 2, 2)
+    with ExitStack() as stack:
+        voc, sr_v = _open(stack, vocals)
+        _cb("decode", 1, 2)
+        inst, sr_i = _open(stack, instrumental)
+        _cb("decode", 2, 2)
+        target_sr = max(sr_v, sr_i)
+        ca = voc.shape[1] if isinstance(voc, np.ndarray) else voc.channels
+        cb = inst.shape[1] if isinstance(inst, np.ndarray) else inst.channels
 
-    channels = max(voc.shape[0], inst.shape[0])
-    frames = max(voc.shape[1], inst.shape[1])
-    voc_ch = int(voc.shape[0])
-    inst_ch = int(inst.shape[0])
-    # 单声道可以复制；2ch+4ch 这类对不上时不要把 numpy 的 broadcast 错误抛出去
-    if voc_ch != inst_ch and voc_ch != 1 and inst_ch != 1:
-        raise ValueError(
-            f"声道数对不上，无法合成：人声 {voc_ch} 声道，伴奏 {inst_ch} 声道"
-            "（只有单声道可以复制到另一侧）"
+        def blocks(gain, out_sr: int = target_sr):
+            left = _blocks(voc, sr_v, out_sr)
+            right = _blocks(inst, sr_i, out_sr)
+            blank_a = np.empty((0, ca), np.float32)
+            blank_b = np.empty((0, cb), np.float32)
+            while True:
+                a, b = next(left, blank_a), next(right, blank_b)
+                if not len(a) and not len(b):
+                    return
+                yield mix_block(a, b, vocal_gain, inst_gain, gain)
+
+        # The global peak chooses the codec before writing. Re-read in bounded
+        # blocks to avoid retaining an entire uncompressed track in memory.
+        n_voc = round((len(voc) if isinstance(voc, np.ndarray) else voc.frames) * target_sr / sr_v)
+        n_inst = round(
+            (len(inst) if isinstance(inst, np.ndarray) else inst.frames) * target_sr / sr_i
         )
-    voc = _fit_length(_fit_channels(voc, channels), frames)
-    inst = _fit_length(_fit_channels(inst, channels), frames)
-
-    _cb("mix", 0, 1)
-    mixed = voc * float(vocal_gain) + inst * float(inst_gain)
-    peak = float(np.abs(mixed).max()) if mixed.size else 0.0
-    # peak<=0 或 <1e-4 视为静音，不放大；否则增益不超过 100
-    silent = peak <= 0 or peak < 1e-4
-    if normalize and not silent:
-        gain = 0.891 / peak
-        if gain > 100.0:
-            gain = 100.0
-            if verbose:
-                print(
-                    "  警告: 峰值过低，归一化增益已限制为 100"
-                    f"（当前峰值 {peak:.6g}，不再放大到 -1 dBFS）"
-                )
-        mixed = mixed * gain
-        peak = float(np.abs(mixed).max()) if mixed.size else 0.0
-    _cb("mix", 1, 1)
-
-    codec, subtype, warning = output_format(fmt, pcm, peak)
-    if warning is not None and verbose:
-        print(f"  警告: {warning}")
-    out_path = _mix_output_path(out_dir, _output_stem(vocals, out_name), codec)
-    # 扩展名是 .part 时 soundfile 无法从文件名判断格式，必须显式传入 format
-    part_path = out_path.with_name(out_path.name + ".part")
-
-    written: list[Path] = []
-    try:
-        _cb("write", 0, 1)
-        sf.write(part_path, mixed.T, target_sr, subtype=subtype, format=codec.upper())
-        os.replace(part_path, out_path)
-        written.append(out_path)
-        if verbose:
-            print(f"  写出: {out_path}（峰值 {peak:.3f}）")
-        _cb("write", 1, 1)
-    except CancelledError:
-        _unlink_quiet(part_path)
-        for p in written:
-            _unlink_quiet(p)
-        raise
-    except (KeyboardInterrupt, Exception):
-        _unlink_quiet(part_path)
-        raise
-    return out_path
+        est_blocks = max(1, (max(n_voc, n_inst) + BLOCK - 1) // BLOCK)
+        peak = 0.0
+        count = 0
+        _cb("mix", 0, est_blocks)
+        for _, local in blocks(None):
+            count += 1
+            peak = max(peak, local)
+            _cb("mix", min(count, est_blocks), est_blocks)
+        gain = normalization(peak) if normalize else 1.0
+        peak *= gain
+        _cb("mix", est_blocks, est_blocks)
+        spec = resolve_output(fmt, pcm, peak, target_sr, channels=max(ca, cb))
+        if spec.warning and verbose:
+            print(f"  警告: {spec.warning}")
+        out_path = _mix_output_path(out_dir, _output_stem(vocals, out_name), spec.ext)
+        part = out_path.with_name(out_path.name + ".part")
+        written = False
+        try:
+            _cb("write", 0, 1)
+            write_total = max(
+                1,
+                round(count * spec.sample_rate / target_sr) if spec.sample_rate != target_sr
+                else count,
+            )
+            with sf.SoundFile(
+                part, "w", spec.sample_rate, max(ca, cb),
+                subtype=spec.subtype, format=spec.sf_format, **spec.sf_kwargs,
+            ) as dest:
+                for i, (data, _) in enumerate(blocks(gain, spec.sample_rate), start=1):
+                    dest.write(data)
+                    _cb("write", min(i, write_total), write_total)
+            os.replace(part, out_path)
+            written = True
+            _cb("write", 1, 1)
+        except BaseException:
+            _unlink_quiet(out_path if written else part)
+            raise
+        return out_path

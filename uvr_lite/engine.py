@@ -1,15 +1,14 @@
 """分离引擎：封装 msst/ 推理子集（vendored，来自 ZFTurbo MSST），提供单文件人声/伴奏分离。
 
-流程：soundfile+soxr 读音频（m4a 兜底 audioread）-> 归一化（可选）
+流程：soundfile+soxr 读音频（m4a 兜底 audioread）-> Rust 分块
 -> BigShifts 圆形时移平均 -> BS-RoFormer 前向
 -> instrumental = mix - vocals（数学无损）-> 写 FLAC/WAV。
 
-会话复用：Separator 类把「模型加载」与「单文件分离」解耦——CLI 多文件与 GUI 批处理
+会话复用：Separator 类把「模型加载」与「单文件分离」解耦——GUI 批处理
 共用一个 Separator，模型只加载一次（fp16 权重约 320MB + 图构建约 20s，逐文件重载是最大浪费）。
 separate_file() 保留为薄封装（每次调用新建会话），兼容旧 API 与测试。
 """
 
-import argparse
 import os
 import pickle
 import sys
@@ -18,8 +17,8 @@ from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
-import numpy as np
 import soundfile as sf
+import soxr
 import torch
 
 # msst/ 采用 `from models.xxx import ...` / `from utils.xxx import ...` 绝对导入，
@@ -28,20 +27,15 @@ _MSST_DIR = str(Path(__file__).resolve().parent.parent / "msst")
 if _MSST_DIR not in sys.path:
     sys.path.insert(0, _MSST_DIR)
 
-from utils.audio_utils import denormalize_audio, normalize_audio  # noqa: E402
-from utils.model_utils import (  # noqa: E402
-    apply_tta,
-    bigshifts_wrapper,
-    load_start_checkpoint,
-    prefer_target_instrument,
-)
 from utils.settings import get_model_from_config  # noqa: E402
 
 from .audio_io import load_audio  # noqa: E402
+from .custom_models import _load_yaml_safe, is_custom_model  # noqa: E402
 from .download import config_path, ensure_model  # noqa: E402
 from .errors import CancelledError  # noqa: E402  re-export（旧调用方兼容）
 from .models import DEFAULT_MODEL, get_model_info  # noqa: E402
-from .output_policy import output_format as _output_format  # noqa: E402
+from .native import residual, vocals  # noqa: E402
+from .output_policy import resolve_output as _resolve_output  # noqa: E402
 from .stems import separation_output_paths  # noqa: E402
 
 
@@ -62,12 +56,15 @@ def load_model(model_name: str, ckpt_path: Path, device: str,
     batch_size 为 None 表示调用方未指定。仅 CPU 会在此时把推理 batch 改为 1；
     显式传入的值各设备都保留。
     """
-    if batch_size is not None and batch_size < 1:
-        raise ValueError("batch_size 必须为正整数")
+    if batch_size is not None and not 1 <= batch_size <= 64:
+        raise ValueError("batch_size 必须为 1–64 的整数")
     info = get_model_info(model_name)
     torch.backends.cudnn.benchmark = True
 
-    model, config = get_model_from_config(info["model_type"], str(config_path(model_name)))
+    cfg_path = Path(info["config_path"]) if "config_path" in info else config_path(model_name)
+    if is_custom_model(model_name) or "config_path" in info:
+        _load_yaml_safe(cfg_path)
+    model, config = get_model_from_config(info["model_type"], str(cfg_path))
     # .safetensors 无 pickle 载入面，加载更快；.ckpt 用 weights_only=True
     # 只允许纯张量/基础类型。注册表模型为 fp16 扁平格式（纯张量）；
     # 上游 exotic 格式失败时给出可行动的错误而非静默回退到不安全加载。
@@ -77,18 +74,18 @@ def load_model(model_name: str, ckpt_path: Path, device: str,
         checkpoint = load_file(str(ckpt_path), device="cpu")
     else:
         try:
-            checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True)
         except (pickle.UnpicklingError, zipfile.BadZipFile, EOFError, RuntimeError) as e:
             raise RuntimeError(
                 f"权重文件含非张量对象或已损坏，安全模式加载失败: {ckpt_path}\n"
                 "请删除该文件后重新下载；若持续失败请提 issue（可能上游格式变更）"
             ) from e
-    args = argparse.Namespace(
-        start_check_point=str(ckpt_path),
-        model_type=info["model_type"],
-        lora_checkpoint_loralib="",
-    )
-    load_start_checkpoint(args, model, checkpoint, type_="inference")
+    for key in ("state", "state_dict", "model_state_dict"):
+        if key in checkpoint:
+            checkpoint = checkpoint[key]
+            break
+    model.load_state_dict(checkpoint, assign=False)
+    del checkpoint
 
     # 线程池只能在 model.to 之前设；interop 每个进程只能成功设一次。
     if device.startswith("cpu"):
@@ -115,38 +112,36 @@ def load_model(model_name: str, ckpt_path: Path, device: str,
 
 
 def _warmup(model, config, device: str) -> None:
-    """预热：跑一次短前向，消除首块推理的 CUDA/cuDNN 内核选择抖动。失败静默。"""
+    """预热：仅在 CUDA 上跑一次短前向，消除首块推理的 cuDNN 内核选择抖动。失败静默。"""
+    if not device.startswith("cuda"):
+        return
     try:
         n_ch = int(getattr(config.audio, "num_channels", 2))
-        chunk = int(getattr(config.inference, "chunk_size", 352800)) // 10
+        chunk = int(
+            getattr(config.inference, "chunk_size", getattr(config.audio, "chunk_size", 352800))
+        ) // 10
+        amp = getattr(config.training, "use_amp", True)
         dummy = torch.zeros(1, n_ch, max(chunk, 2048))
-        with torch.inference_mode():
+        with torch.inference_mode(), torch.autocast("cuda", enabled=amp):
             model(dummy.to(device))
     except Exception:
         pass
 
 
-def _load_audio(path: Path, sr: int) -> np.ndarray:
-    """兼容旧调用点 / 测试 monkeypatch 的薄封装：解码并重采样为 (channels, samples)。
-
-    实现在 uvr_lite.audio_io（与合成路径共用同一条解码链路）。
-    """
-    return load_audio(path, sr)[0]
-
-
 class Separator:
     """引擎会话：模型只加载一次，可连续分离多个文件。
 
-    CLI 多文件与 GUI 批处理都通过它复用模型，避免每文件重复加载
+    GUI 批处理都通过它复用模型，避免每文件重复加载
     （fp16 权重读取 + 图构建约 20s/次）。
     """
 
     def __init__(self, model_name: str = DEFAULT_MODEL, device: str = "auto",
                  batch_size: int | None = None, num_overlap: int | None = None,
                  verbose: bool = True):
-        for name, value in (("batch_size", batch_size), ("num_overlap", num_overlap)):
-            if value is not None and value < 1:
-                raise ValueError(f"{name} 必须为正整数")
+        if batch_size is not None and not 1 <= batch_size <= 64:
+            raise ValueError("batch_size 必须为 1–64 的整数")
+        if num_overlap is not None and num_overlap < 1:
+            raise ValueError("num_overlap 必须为正整数")
         self.model_name = model_name
         self.device = pick_device(device)
         self.verbose = verbose
@@ -179,7 +174,7 @@ class Separator:
         progress_callback(phase, done, total) -> bool：
           phase 为 "decode" / "infer" / "chunk" / "tta" / "tta_chunk" / "write"；
           返回 False 表示请求取消，引擎抛 CancelledError 并只删除本次写出的成品。
-          不传（CLI 路径）时行为与旧版完全一致。
+          不传时行为与旧版完全一致。
         """
         input_path = Path(input_path)
         if not input_path.exists():
@@ -197,64 +192,39 @@ class Separator:
                   f" | 采样率: {self.sample_rate}")
 
         _cb("decode", 0, 1)
-        mix = _load_audio(input_path, self.sample_rate)  # (channels, samples)，恒为 2D
-        if mix.shape[0] == 1 and getattr(self.config.audio, "num_channels", 1) == 2:
-            mix = np.concatenate([mix, mix], axis=0)  # mono 输入按 stereo 模型复制双声道
+        mix = load_audio(input_path, self.sample_rate)[0]  # (channels, samples)，恒为 2D
         _cb("decode", 1, 1)
-
-        mix_orig = mix.copy()
-
-        norm_params = None
-        if getattr(self.config.inference, "normalize", False):
-            mix, norm_params = normalize_audio(mix)
-
-        model_type = _model_type_of(self.model_name)
-        waveforms = bigshifts_wrapper(
-            self.config, self.model, mix, self.device,
-            model_type=model_type, pbar=self.verbose, bigshifts=bigshifts,
-            progress_cb=lambda done, total: _cb("infer", done, total),
-            demix_progress_cb=lambda done, total: _cb("chunk", done, total),
-        )
-        if tta:
-            waveforms = apply_tta(
-                self.config, self.model, mix, waveforms, self.device,
-                model_type, bigshifts=bigshifts, pbar=self.verbose,
-                progress_cb=lambda done, total: _cb("tta", done, total),
-                demix_progress_cb=lambda done, total: _cb("tta_chunk", done, total),
-            )
-
-        # instrumental = 原混合 - 目标声部（数学无损）。两输入须同域：
-        # vocals 只反归一化一次，写盘与相减共用这份原始域结果。
-        instruments = prefer_target_instrument(self.config)[:]
-        target = "vocals" if "vocals" in [i.lower() for i in instruments] else instruments[0]
-        target_key = next(i for i in instruments if i.lower() == target)
-        if norm_params is not None:
-            waveforms[target_key] = denormalize_audio(waveforms[target_key], norm_params)
-        waveforms["instrumental"] = mix_orig - waveforms[target_key]
+        voice = vocals(mix, self.model, self.config, self.device, bigshifts, tta, _cb)
+        backing, voice_peak, inst_peak = residual(mix, voice)
+        del mix
 
         outputs = []
-        for instr_key, stem_name in [(target_key, target), ("instrumental", "instrumental")]:
-            est = waveforms[instr_key]
-            peak = float(np.abs(est).max())
-            codec, subtype, warn = _output_format(fmt, pcm, peak)
-            outputs.append((est, peak, codec, subtype, warn, stem_name))
+        for est, peak, stem_name in ((voice, voice_peak, "vocals"),
+                                     (backing, inst_peak, "instrumental")):
+            spec = _resolve_output(fmt, pcm, peak, self.sample_rate, channels=est.shape[1])
+            outputs.append((est, peak, spec, stem_name))
         paths = separation_output_paths(
-            out_dir, input_path.stem, [(output[5], output[2]) for output in outputs],
+            out_dir, input_path.stem, [(output[3], output[2].ext) for output in outputs],
         )
 
         written: list[Path] = []
         part_path: Path | None = None
         try:
             for idx, (output, out_path) in enumerate(zip(outputs, paths, strict=True), start=1):
-                est, peak, codec, subtype, warn, _ = output
-                if warn is not None and self.verbose:
-                    print(f"  警告: {warn}")
+                est, peak, spec, _ = output
+                if spec.warning is not None and self.verbose:
+                    print(f"  警告: {spec.warning}")
+                audio_out = (
+                    soxr.resample(est, self.sample_rate, spec.sample_rate, quality="HQ")
+                    if spec.sample_rate != self.sample_rate
+                    else est
+                )
 
                 # 先写同目录 .part，成功后再换名为成品，避免半截文件顶着最终名。
                 part_path = out_path.with_name(out_path.name + ".part")
                 sf.write(
-                    part_path, est.T, self.sample_rate,
-                    subtype=subtype, format=codec.upper(),
+                    part_path, audio_out, spec.sample_rate,
+                    subtype=spec.subtype, format=spec.sf_format, **spec.sf_kwargs,
                 )
                 os.replace(part_path, out_path)
                 part_path = None
@@ -298,7 +268,3 @@ def separate_file(
     return sep.separate(input_path, out_dir, pcm=pcm, fmt=fmt,
                         bigshifts=bigshifts, tta=tta,
                         progress_callback=progress_callback)
-
-
-def _model_type_of(model_name: str) -> str:
-    return get_model_info(model_name)["model_type"]

@@ -1,7 +1,7 @@
 """音频解码 / 重采样 / 文件发现：soundfile + soxr（m4a 兜底 audioread）。
 
-从 engine.py 抽出且不 import torch——合成（uvr_lite.mix）与 CLI 批量扫描
-不付 torch 导入成本。engine._load_audio 保留为薄封装，兼容旧调用点与测试。
+从 engine.py 抽出且不 import torch——合成（uvr_lite.mix）与批量扫描
+不付 torch 导入成本。
 替代 librosa.load，连带省掉 scipy/numba/llvmlite 等约 320MB 依赖。
 """
 
@@ -11,8 +11,17 @@ import numpy as np
 import soundfile as sf
 import soxr
 
-# 常见音频格式（soundfile 主链路可解码的子集；mp3 需 libsndfile ≥ 1.1）
-AUDIO_EXTS = {".mp3", ".flac", ".wav", ".ogg", ".m4a"}
+from .native import directory_names
+
+# 常见主流音频格式：
+# - libsndfile 1.2+ 原生直解：wav/flac/mp3/ogg/opus/aiff/aif/caf/w64/rf64
+# - audioread 兜底（需系统 ffmpeg）：m4a/aac/wma/alac/ape/wv/webm/mp4
+# 注意：与 native/files.rs 的目录扫描后缀表保持一致。
+AUDIO_EXTS = {
+    ".wav", ".flac", ".mp3", ".m4a", ".ogg", ".opus",
+    ".aiff", ".aif", ".aac", ".wma", ".alac", ".ape",
+    ".wv", ".caf", ".w64", ".rf64", ".webm", ".mp4",
+}
 
 
 def is_audio(path: Path) -> bool:
@@ -28,10 +37,7 @@ def scan_audio_files(folder: Path) -> list[Path]:
     folder = Path(folder)
     if not folder.is_dir():
         return []
-    return sorted(
-        (p.resolve() for p in folder.iterdir() if p.is_file() and is_audio(p)),
-        key=lambda p: p.name.lower(),
-    )
+    return [Path(name).resolve() for name in directory_names(folder)]
 
 
 def read_audio(path: Path) -> tuple[np.ndarray, int]:
@@ -69,11 +75,15 @@ def _read_audioread(path: Path) -> tuple[np.ndarray, int]:
     with audioread.audio_open(str(path)) as af:
         orig_sr = af.samplerate
         ch = af.channels
-        blocks = [
-            np.frombuffer(b, dtype=np.int16).reshape(-1, ch).astype(np.float32) / 32768.0
-            for b in af
-        ]
-    return np.concatenate(blocks, axis=0), orig_sr
+        raw = b"".join(af)
+    if ch < 1:
+        raise RuntimeError("音频声道数无效")
+    frame_bytes = 2 * ch
+    usable = len(raw) - (len(raw) % frame_bytes)
+    if usable == 0:
+        return np.empty((0, ch), dtype=np.float32), orig_sr
+    data = np.frombuffer(raw[:usable], dtype=np.int16).reshape(-1, ch).astype(np.float32)
+    return data / 32768.0, orig_sr
 
 
 def resample_audio(data: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:

@@ -1,10 +1,10 @@
-# 模型权重（默认模型 fp16 safetensors ~320MB，由 `uvr-lite download` 获取，不入 git）
+# 模型权重与自定义模型目录（按需下载或导入，不入 git）
 /models/
 # 未完成下载：整段 .part，以及多段并行下载的分片 .part.s0..sN（断点续传用，失败也保留）
 *.part
 *.part.s*
 
-# torch 推理引擎（dev 模式下装在仓库根：torch_cpu/ 约 700MB，torch_cuda/ 数 GB）
+# torch 推理引擎（安装/本地调试布局：torch_cpu/ 约 700MB，torch_cuda/ 数 GB）
 # torch.ini 记录本机选了哪个引擎（UI 写入、启动时读取），各机器不同，不入 git
 /torch_cpu/
 /torch_cuda/
@@ -15,7 +15,7 @@
 .venv/
 venv/
 
-# 运行日志（本地排错用，UI/CLI 写 logs/uvr-lite.log，不入 git）
+# 运行日志（本地排错用，UI 写 logs/uvr-lite.log，不入 git）
 /logs/
 
 # Python
@@ -42,13 +42,12 @@ _smoke*
 # graphify 知识图谱（/graphify 生成，可随时重建，不入 git）
 graphify-out/
 
-# Agent/工具临时产物（权重转换实测等，可随时重建，不入 git）
+# Agent/工具临时产物（原生库编译中间产物等，可随时重建，不入 git）
 .artifacts/
 .hallmark/
 
-# 开发脚本的临时输出（scripts/analyze.py、compose.py 写 tmp/，verify_progress.py 写 _verify_out/）
+# 本地临时目录
 /tmp/
-/_verify_out/
 
 # 外部审查/交接草稿（本地留档即可，不入 git）
 /docs/reviews/
@@ -59,3 +58,8 @@ graphify-out/
 # 其他
 .DS_Store
 Thumbs.db
+
+# Locally built Rust audio library
+/uvr_lite/uvr_dsp.dll
+/uvr_lite/uvr_dsp.so
+/uvr_lite/uvr_dsp.dylib
