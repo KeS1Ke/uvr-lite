@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 210" width="960" height="210" role="img">
+  <title>分离与合成流程示意</title>
+  <defs><linearGradient id="bg" x2="1" y2="1"><stop stop-color="#172949"/><stop offset="1" stop-color="#121729"/></linearGradient></defs>
+  <rect width="960" height="210" rx="20" fill="url(#bg)"/>
+  <g font-family="Segoe UI,Microsoft YaHei,sans-serif">
+    <g transform="translate(18 18)">
+      <rect width="304" height="174" rx="13" fill="#101c30" stroke="#344260"/>
+      <path d="M2 6h8l2 3h12v13H2ZM2 11h22" transform="translate(20 21)" stroke="#bea3ff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="58" y="42" font-size="19" font-weight="600" fill="#bea3ff">原始混音</text>
+      <text x="20" y="91" font-size="22" font-weight="600" fill="#f3f7ff">导入歌曲或文件夹</text>
+      <text x="20" y="131" font-size="17" fill="#c0cee2">选择分离模型</text>
+    </g>
+    <g transform="translate(328 18)">
+      <rect width="304" height="174" rx="13" fill="#101c30" stroke="#344260"/>
+      <path d="M2 11v4M7 6v14M12 2v22M17 8v10M22 5v16" transform="translate(20 21)" stroke="#6fe2df" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="58" y="42" font-size="19" font-weight="600" fill="#6fe2df">双轨输出</text>
+      <text x="20" y="91" font-size="22" font-weight="600" fill="#f3f7ff">人声与伴奏</text>
+      <text x="20" y="131" font-size="17" fill="#c0cee2">分别调整两轨增益</text>
+    </g>
+    <g transform="translate(638 18)">
+      <rect width="304" height="174" rx="13" fill="#101c30" stroke="#344260"/>
+      <path d="M4 13l6 6L23 6" transform="translate(20 21)" stroke="#ffcc87" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="58" y="42" font-size="19" font-weight="600" fill="#ffcc87">重新合成</text>
+      <text x="20" y="91" font-size="22" font-weight="600" fill="#f3f7ff">导出新的混音</text>
+      <text x="20" y="131" font-size="17" fill="#c0cee2">FLAC · WAV</text>
+    </g>
+  </g>
+</svg>
