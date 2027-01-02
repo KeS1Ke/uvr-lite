@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uvr-lite"
-version = "0.1.9"
+version = "0.3.0"
 description = "轻量级人声/伴奏分离与合成工具：BS-RoFormer（模型与 UVR 同源）+ torch 本地推理"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,7 +21,7 @@ dependencies = [
     "numpy>=1.24",
     "torch>=2.1",
     "safetensors>=0.4",
-    "soundfile>=0.12",
+    "soundfile>=0.13",
     "soxr>=0.3",
     "audioread>=3.0",
     "pyyaml>=6.0",
@@ -29,15 +29,12 @@ dependencies = [
     "einops>=0.7",
     "beartype>=0.16",
     "rotary-embedding-torch>=0.4",
-    "tqdm>=4.60",
     "packaging>=23",
+    "PySide6-Essentials>=6.6",
 ]
 
-[project.scripts]
-uvr-lite = "uvr_lite.cli:main"
-
-[project.optional-dependencies]
-ui = ["PySide6-Essentials>=6.6"]
+[project.gui-scripts]
+uvr-lite = "uvr_lite.ui.__main__:main"
 
 # msst/ 与 msst/utils、msst/models 没有 __init__.py（vendored 绝对导入，不能改成包）。
 # namespaces = true 让它们按 PEP 420 进 wheel，安装后与 uvr_lite 平级于 site-packages。
@@ -48,7 +45,7 @@ exclude = ["tests*", "scripts*", "installer*", "docs*", "build*", "dist*", "grap
 namespaces = true
 
 [tool.setuptools.package-data]
-uvr_lite = ["configs/*.yaml"]
+uvr_lite = ["configs/*.yaml", "uvr_dsp.dll", "uvr_dsp.so", "uvr_dsp.dylib"]
 "uvr_lite.ui" = ["resources/*"]
 
 [tool.ruff]
@@ -62,9 +59,3 @@ select = ["E", "W", "F", "I", "UP", "B", "C4", "SIM", "RUF"]
 # 中文注释/字符串里的全角标点会被 RUF001-3 误报为"混淆字符"，属中文项目
 # 噪音（1164 条），整体关闭；代码质量规则不受影响
 ignore = ["RUF001", "RUF002", "RUF003"]
-
-[tool.ruff.lint.per-file-ignores]
-# 演示/开发工具脚本：dict() 构造与依赖前序计算的可计算默认值属有意风格；
-# numpy 混型时防御性 int(round()) 转换必要（RUF046 按纯 Python 语义误报）；
-# 长数值表达式一行式可读性优先（E501 放行）
-"scripts/**" = ["C408", "B008", "RUF046", "E501"]
