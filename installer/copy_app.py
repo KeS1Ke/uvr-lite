@@ -4,26 +4,25 @@ import shutil
 from pathlib import Path
 
 # 需要复制进安装目录的顶层项（其余一律不复制）
-_INCLUDE = ("uvr_lite", "msst", "pyproject.toml", "README.md")
-# 复制过程中跳过的目录/后缀。
-# 注意 "models" 只排除仓库根的权重目录；msst/models/ 是模型定义代码，必须保留。
-_EXCLUDE_DIRS = {"__pycache__", ".git", ".venv", "models", "node_modules",
-                 ".pytest_cache", "tests", "installer", "scripts", "docs",
-                 "graphify-out", ".idea", ".vscode", "build", "dist"}
+_INCLUDE = ("uvr_lite", "msst", "pyproject.toml", "README.md", "README.zh-CN.md", "LICENSE")
+# 复制过程中跳过的目录/后缀（仅遍历 _INCLUDE 下的子目录；msst/models/ 是模型定义代码，保留）
+_EXCLUDE_DIRS = {
+    "__pycache__", ".git", ".venv", "node_modules", ".pytest_cache",
+    "tests", "installer", "scripts", "docs", "graphify-out",
+    ".idea", ".vscode", "build", "dist",
+}
 _EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".egg-info")
 
 
-def _make_ignore(root: Path):
-    """copytree ignore 回调：顶层（root 下）排除 _EXCLUDE_DIRS 全部；
-    子目录不排除 "models"（msst/models 是代码）。"""
-    def _ignore(dirpath: str, names: list) -> set[str]:
-        top = Path(dirpath) == root
-        exclude = _EXCLUDE_DIRS if top else _EXCLUDE_DIRS - {"models"}
-        return {n for n in names
-                if n in exclude
-                or n.endswith(_EXCLUDE_SUFFIXES)
-                or ((Path(dirpath) / n).is_dir() and n.startswith("."))}
-    return _ignore
+def _ignore(dirpath: str, names: list[str]) -> set[str]:
+    """copytree ignore 回调：排除缓存目录、隐藏目录及字节码后缀。"""
+    base = Path(dirpath)
+    return {
+        n for n in names
+        if n in _EXCLUDE_DIRS
+        or n.endswith(_EXCLUDE_SUFFIXES)
+        or ((base / n).is_dir() and n.startswith("."))
+    }
 
 
 def copy_app_source(src: Path, dest: Path) -> int:
@@ -38,7 +37,8 @@ def copy_app_source(src: Path, dest: Path) -> int:
         except OSError as e:
             raise RuntimeError(
                 f"程序目录被占用，无法更新：{e}\n"
-                "请先关闭正在运行的 uvr-lite 窗口，再重新安装。") from e
+                "请先关闭正在运行的 uvr-lite 窗口，再重新安装。"
+            ) from e
     dest.mkdir(parents=True)
     count = 0
     for item in _INCLUDE:
@@ -47,7 +47,7 @@ def copy_app_source(src: Path, dest: Path) -> int:
             continue
         dp = dest / item
         if sp.is_dir():
-            shutil.copytree(sp, dp, ignore=_make_ignore(src))
+            shutil.copytree(sp, dp, ignore=_ignore)
             count += sum(1 for _ in dp.rglob("*") if _.is_file())
         else:
             shutil.copy2(sp, dp)
